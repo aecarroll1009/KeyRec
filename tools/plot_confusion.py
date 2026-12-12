@@ -27,19 +27,11 @@ for _d in (_os.path.join(_ROOT, "training"), _os.path.join(_ROOT, "tools")):
         _sys.path.insert(0, _d)
 # ----------------------------------------------------------------------------
 
-
-SURFACE = "#fcfcfb"
-TEXT_PRIMARY = "#0b0b0b"
-TEXT_SECONDARY = "#52514e"
-GRID = "#e0dfda"
+from plot_style import GRID, SURFACE, TEXT_PRIMARY, TEXT_SECONDARY, new_figure, save_figure
 
 
 def _normalize_rows(cm):
-    """Row-normalize a confusion matrix so each row sums to 1.
-
-    Row normalization judges each key on its own recall, regardless of
-    support. A raw-count map would instead make better-represented keys
-    look brighter once the pool grows unevenly across sessions.
+    """Row-normalize a confusion matrix so each key is shaded by its own recall, independent of its support.
 
     Args:
         cm: 2-D confusion matrix, rows are true class, columns are predicted.
@@ -53,11 +45,7 @@ def _normalize_rows(cm):
 
 
 def _make_colormap():
-    """Build the sequential heatmap colormap.
-
-    Sequential single hue, light to dark, since the encoded value is a
-    magnitude in [0, 1]. Matches the categorical slot-1 blue used in the
-    training-curve figure.
+    """Build a single-hue light-to-dark blue colormap for values in [0, 1].
 
     Returns:
         A LinearSegmentedColormap running from the surface colour to a
@@ -69,7 +57,7 @@ def _make_colormap():
 
 
 def _draw_heatmap(ax, norm, labels):
-    """Draw the heatmap image and the axis tick labels.
+    """Draw the heatmap image and label both axes with the class names.
 
     Args:
         ax: Matplotlib axes to draw on.
@@ -92,10 +80,7 @@ def _draw_heatmap(ax, norm, labels):
 
 
 def _annotate_cells(ax, cm, norm):
-    """Write per-cell counts and ring off-diagonal errors.
-
-    Counts are drawn only where a cell is nonzero. Off-diagonal errors get
-    a ring so they stand out.
+    """Write the count in every nonzero cell and ring the off-diagonal ones.
 
     Args:
         ax: Matplotlib axes to draw on.
@@ -119,13 +104,12 @@ def _annotate_cells(ax, cm, norm):
 
 
 def _style_grid(ax, n):
-    """Add the cell-separator gridlines and style ticks and spines.
+    """Separate the cells with surface-coloured gridlines and style the ticks and spines.
 
     Args:
         ax: Matplotlib axes to style.
         n: Number of classes; the grid is n by n.
     """
-    # 2px surface-colour gap between cells.
     ax.set_xticks(np.arange(-0.5, n, 1), minor=True)
     ax.set_yticks(np.arange(-0.5, n, 1), minor=True)
     ax.grid(which="minor", color=SURFACE, linewidth=1.5)
@@ -136,7 +120,7 @@ def _style_grid(ax, n):
 
 
 def _add_colorbar(fig, ax, im):
-    """Add the colorbar and its label.
+    """Add a labelled colorbar beside the heatmap.
 
     Args:
         fig: Matplotlib figure to attach the colorbar to.
@@ -163,18 +147,12 @@ def plot_confusion(cm, labels, title, out_path, accuracy=None, note=None):
     Returns:
         The output path.
     """
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
     cm = np.asarray(cm, dtype=np.float64)
     n = len(labels)
     norm = _normalize_rows(cm)
 
     size = max(7.5, 0.34 * n + 3.0)
-    fig, ax = plt.subplots(figsize=(size, size * 0.92), facecolor=SURFACE)
-    ax.set_facecolor(SURFACE)
-
+    fig, ax = new_figure((size, size * 0.92))
     im = _draw_heatmap(ax, norm, labels)
 
     head = title if accuracy is None else f"{title}   accuracy {accuracy:.1%}"
@@ -187,11 +165,37 @@ def plot_confusion(cm, labels, title, out_path, accuracy=None, note=None):
     if note:
         fig.text(0.008, 0.008, note, fontsize=8, color=TEXT_SECONDARY)
 
-    fig.tight_layout(rect=(0, 0.02, 1, 1))
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    fig.savefig(out_path, dpi=150, facecolor=SURFACE)
-    plt.close(fig)
-    return out_path
+    return save_figure(fig, out_path, rect=(0, 0.02, 1, 1))
+
+
+def _adjacency_note(adj):
+    """Build the footnote summarizing how many errors landed on an adjacent key.
+
+    Args:
+        adj: The adjacency dict from evaluate(), or None.
+
+    Returns:
+        The footnote text, or None if no error could be scored.
+    """
+    if not adj or not adj.get("n_scored"):
+        return None
+    return (f"{adj['n_errors']} errors; {adj['n_adjacent']} on a physically adjacent key "
+            f"({adj['frac_adjacent']:.0%} vs {adj['baseline']:.0%} chance). "
+            "Orange rings mark off-diagonal errors.")
+
+
+def build_parser():
+    """Build the argument parser for the labelled confusion-matrix CLI.
+
+    Returns:
+        Configured argparse.ArgumentParser.
+    """
+    p = argparse.ArgumentParser(description="Labelled confusion matrix for a checkpoint.")
+    p.add_argument("--data", default="dataset.npz")
+    p.add_argument("--ckpt", default="checkpoint.pt")
+    p.add_argument("--title", default=None)
+    p.add_argument("--out", default="confusion_labelled.png")
+    return p
 
 
 def main(argv=None):
@@ -205,32 +209,18 @@ def main(argv=None):
     """
     import evaluate as E
 
-    p = argparse.ArgumentParser(description="Labelled confusion matrix for a checkpoint.")
-    p.add_argument("--data", default="dataset.npz")
-    p.add_argument("--ckpt", default="checkpoint.pt")
-    p.add_argument("--title", default=None)
-    p.add_argument("--out", default="confusion_labelled.png")
-    args = p.parse_args(argv)
+    args = build_parser().parse_args(argv)
 
     for path, what in ((args.data, "dataset"), (args.ckpt, "checkpoint")):
         if not os.path.isfile(path):
             print(f"error: {what} not found: {path}", file=sys.stderr)
             return 2
 
-    # cm_path=None: the unlabelled PNG is not wanted here, only the numbers.
     res = E.evaluate(args.data, args.ckpt, cm_path=None, device="cpu", verbose=False)
-    cm, labels = res["confusion"], res["labels"]
     acc = res.get("accuracy")
-
-    adj = res.get("adjacency") or {}
-    note = None
-    if adj.get("n_scored"):
-        note = (f"{adj['n_errors']} errors; {adj['n_adjacent']} on a physically adjacent key "
-                f"({adj['frac_adjacent']:.0%} vs {adj['baseline']:.0%} chance). "
-                "Orange rings mark off-diagonal errors.")
-
-    out = plot_confusion(cm, labels, args.title or res.get("model_kind", "model"),
-                         args.out, accuracy=acc, note=note)
+    out = plot_confusion(res["confusion"], res["labels"],
+                         args.title or res.get("model_kind", "model"), args.out,
+                         accuracy=acc, note=_adjacency_note(res.get("adjacency")))
     print(f"accuracy {acc:.4f}  ->  {out}")
     return 0
 

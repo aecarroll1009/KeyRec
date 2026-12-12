@@ -7,9 +7,9 @@ Run:  python test_features.py
 """
 
 import os
+import shutil
 import struct
 import tempfile
-import wave
 
 import numpy as np
 
@@ -63,8 +63,7 @@ def synth_clip(sr, n, seed=0):
     x = (rng.standard_normal(n) * 0.003).astype(np.float32)
     burst_n = min(n, int(0.03 * sr))
     decay = np.exp(-np.linspace(0, 6, burst_n)).astype(np.float32)
-    start = int(0.15 * ik.PREROLL) if hasattr(ik, "PREROLL") else 0
-    start = min(start, n - burst_n) if n > burst_n else 0
+    start = min(int(0.15 * ik.PREROLL), n - burst_n) if n > burst_n else 0
     x[start:start + burst_n] += (rng.standard_normal(burst_n) * decay * 0.6).astype(np.float32)
     return x
 
@@ -205,13 +204,17 @@ def test_pool_grows_across_sessions():
 
     Sessions live in their own subdirectories, and their clips accumulate under one label.
     """
-    import isolate_keystrokes as ik
-
     sr = 48000
     with tempfile.TemporaryDirectory() as tmp:
         pool = os.path.join(tmp, "training_clips")
 
         def fake_session(name, per_label):
+            """Write per_label synthetic clips for keys 'a' and 'space' into pool/<name>.
+
+            Args:
+                name: Session subdirectory name.
+                per_label: Clips to write per key.
+            """
             for label in ("a", "space"):
                 d = os.path.join(pool, name)
                 os.makedirs(d, exist_ok=True)
@@ -235,7 +238,6 @@ def test_pool_grows_across_sessions():
         assert not any("session" in l for l in labels2), labels2
 
         # Re-extracting one session must not disturb the other.
-        import shutil
         shutil.rmtree(os.path.join(pool, "session02"))
         X3, _, _ = ft.build_dataset(pool)
         assert X3.shape[0] == 8, "removing session02 did not leave session01 intact"
@@ -244,6 +246,7 @@ def test_pool_grows_across_sessions():
 
 
 def main():
+    """Run every features test."""
     test_backend_shapes()
     test_numpy_matches_librosa()
     test_time_shift_zero_filled()

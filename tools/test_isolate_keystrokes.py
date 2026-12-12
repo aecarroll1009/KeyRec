@@ -44,6 +44,12 @@ def synth_keystrokes(sr, n, gap_s=1.0, burst_ms=30.0, amp=0.6, seed=0, bumps=())
     decay = np.exp(-np.linspace(0, 6, burst_n)).astype(np.float32)
 
     def add_burst(center_s, a):
+        """Add one decaying-noise burst to x in place.
+
+        Args:
+            center_s: Burst start time, seconds.
+            a: Burst amplitude.
+        """
         start = int(center_s * sr)
         b = (rng.standard_normal(burst_n) * decay * a).astype(np.float32)
         end = min(start + burst_n, len(x))
@@ -301,6 +307,7 @@ def run_clip_lifecycle_tests():
 
 
 def main():
+    """Run every isolate_keystrokes test."""
     run_wav_parsing_and_detection_tests()
     run_clip_lifecycle_tests()
     print("\nALL TESTS PASSED")

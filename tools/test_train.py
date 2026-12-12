@@ -122,24 +122,14 @@ def test_augment_batch_shape_and_zero_fill():
     print("augment_batch: shape preserved, time-shift zero-filled (not circular) OK")
 
 
-def test_augment_batch_torch_matches_numpy_semantics():
-    """Verify the torch augmentation matches the numpy path's shape, zero-fill, and mask-fill behavior.
+def _check_torch_shift_zero_fills(gen):
+    """Assert the torch time shift leaves a zero-filled contiguous edge, never a circular wrap.
 
-    Runs on CPU tensors.
+    Args:
+        gen: CPU torch Generator, advanced in place.
     """
     import torch
 
-    X, _, _ = make_separable_dataset(4)
-    gen = torch.Generator(device="cpu"); gen.manual_seed(0)
-
-    batch = torch.from_numpy(X[:8].copy())
-    out = T.augment_batch_torch(batch, gen)
-    assert out.shape == batch.shape, "torch augment changed batch shape"
-    assert out.dtype == torch.float32
-    assert torch.any(out != batch), "torch augment changed nothing"
-    assert torch.all(torch.isfinite(out)), "torch augment produced non-finite values"
-
-    # Zero-filled contiguous edge, never a circular wrap.
     ones = torch.ones((16, 64, 64), dtype=torch.float32)
     shifted = T.augment_batch_torch(ones, gen, frac=0.0, n_masks=0)
     found = 0
@@ -155,10 +145,19 @@ def test_augment_batch_torch_matches_numpy_semantics():
         assert k <= int(round(0.4 * 64)), "torch time-shift exceeded max_frac"
     assert found > 0, "no image in the batch drew a nonzero shift"
 
-    # Mask fill value: pinned with max_frac=0.0 so there is no shift, so the
-    # mean is exactly the input's own mean and every masked cell must equal
-    # it. An all-ones probe would pass for any fill <= 1 (including 0.0, or
-    # the wrong image's mean), so use varied per-image data instead.
+
+def _check_torch_masks_fill_with_image_mean(gen):
+    """Assert each masked cell holds its own image's mean and unmasked cells are untouched.
+
+    With max_frac=0.0 there is no shift, so the fill must equal the input's
+    own mean. Images get clearly different means so a wrong-image or zero
+    fill cannot pass.
+
+    Args:
+        gen: CPU torch Generator, advanced in place.
+    """
+    import torch
+
     probe = torch.rand((6, 64, 64), generator=gen, dtype=torch.float32)
     probe[1] *= 0.2  # give the images clearly different means
     probe[2] = probe[2] * 0.5 + 0.5
@@ -169,6 +168,24 @@ def test_augment_batch_torch_matches_numpy_semantics():
     assert torch.allclose(filled[changed], expected[changed], atol=1e-6), \
         "masked cells are not filled with their own image's mean"
     assert torch.equal(filled[~changed], probe[~changed]), "unmasked cells were altered"
+
+
+def test_augment_batch_torch_matches_numpy_semantics():
+    """Verify the torch augmentation matches the numpy path's shape, zero-fill, and mask-fill behavior on CPU."""
+    import torch
+
+    X, _, _ = make_separable_dataset(4)
+    gen = torch.Generator(device="cpu"); gen.manual_seed(0)
+
+    batch = torch.from_numpy(X[:8].copy())
+    out = T.augment_batch_torch(batch, gen)
+    assert out.shape == batch.shape, "torch augment changed batch shape"
+    assert out.dtype == torch.float32
+    assert torch.any(out != batch), "torch augment changed nothing"
+    assert torch.all(torch.isfinite(out)), "torch augment produced non-finite values"
+
+    _check_torch_shift_zero_fills(gen)
+    _check_torch_masks_fill_with_image_mean(gen)
     print("augment_batch_torch: shape/zero-fill/mask-fill match the numpy path OK")
 
 
@@ -258,6 +275,14 @@ def test_deterministic_flag_makes_cuda_repeatable():
     saved = (torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic)
 
     def run(det):
+        """Train once on CUDA with the given --deterministic setting.
+
+        Args:
+            det: Value passed as deterministic.
+
+        Returns:
+            Tuple (flattened weights, checkpoint).
+        """
         _, ck = T.train_model(X, Y, labels, kind="cnn", epochs=8, batch_size=16,
                               seed=7, device="cuda", out_path=None, verbose=False,
                               deterministic=det)
@@ -330,6 +355,7 @@ def test_training_learns_and_saves_checkpoint():
 
 
 def main():
+    """Run every train test."""
     test_dataset_hash()
     test_stratified_split_covers_all_classes()
     test_augment_batch_shape_and_zero_fill()

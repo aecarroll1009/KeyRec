@@ -11,6 +11,7 @@ Usage:
 """
 
 import argparse
+import itertools
 import os
 import struct
 import sys
@@ -26,8 +27,7 @@ from train import dataset_hash, resolve_device
 class DatasetContractError(RuntimeError):
     """Raised when the dataset no longer matches the checkpoint it was trained against.
 
-    Its own type lets the CLI print the `REFUSED:` banner for exactly this failure.
-    Subclasses RuntimeError, so existing `except RuntimeError` callers still work.
+    The CLI prints the `REFUSED:` banner for this error type only.
     """
 
 
@@ -37,13 +37,12 @@ class DatasetContractError(RuntimeError):
 # QWERTY board so that diagonal neighbours land at a realistic distance.
 # ----------------------------------------------------------------------------
 def _keyboard_coords():
-    """Approximate physical (x, y) position of each key, in key-widths.
+    """Return the approximate physical (x, y) position of each key, in key-widths.
 
     Returns:
         Dict mapping key label to an (x, y) tuple.
     """
     coords = {}
-    # number row (label '0' sits at the far right, as on the keyboard)
     for i, ch in enumerate("1234567890"):
         coords[ch] = (float(i), 0.0)
     for i, ch in enumerate("qwertyuiop"):
@@ -83,9 +82,7 @@ def confusion_matrix(y_true, y_pred, n_classes):
 
 
 def per_class_prf(cm):
-    """Compute precision, recall, F1, and support for each class.
-
-    Guards against 0/0 by returning 0.0 instead of NaN.
+    """Compute precision, recall, F1, and support for each class, using 0.0 where a ratio would be 0/0.
 
     Args:
         cm: Confusion matrix, shape (n_classes, n_classes), rows = true
@@ -96,8 +93,8 @@ def per_class_prf(cm):
         for support) array of length n_classes.
     """
     tp = np.diag(cm).astype(np.float64)
-    pred_tot = cm.sum(axis=0).astype(np.float64)   # column sums: predicted-as-c
-    true_tot = cm.sum(axis=1).astype(np.float64)   # row sums:    actually-c (support)
+    pred_tot = cm.sum(axis=0).astype(np.float64)
+    true_tot = cm.sum(axis=1).astype(np.float64)
 
     precision = np.divide(tp, pred_tot, out=np.zeros_like(tp), where=pred_tot > 0)
     recall = np.divide(tp, true_tot, out=np.zeros_like(tp), where=true_tot > 0)
@@ -107,10 +104,7 @@ def per_class_prf(cm):
 
 
 def macro_f1_present(f1, support):
-    """Average F1 over classes that actually appear in the held-out set.
-
-    Absent classes are excluded. Including them would drag the score down for
-    reasons unrelated to model quality.
+    """Average F1 over the classes that appear in the held-out set, ignoring absent ones.
 
     Args:
         f1: Per-class F1 scores, float array (n_classes,).
@@ -130,7 +124,7 @@ def macro_f1_present(f1, support):
 # Adjacent-key clustering check
 # ----------------------------------------------------------------------------
 def _keyboard_distance(coords, labels, a, b):
-    """Euclidean distance in key-widths between two labels' key positions.
+    """Return the Euclidean distance in key-widths between two classes' key positions.
 
     Args:
         coords: Dict from _keyboard_coords, mapping key label to (x, y).
@@ -177,7 +171,7 @@ def _adjacent_error_fraction(y_true, y_pred, labels, coords, threshold):
 
 
 def _adjacent_pair_baseline(y_true, y_pred, labels, coords, threshold):
-    """Compute the chance rate of adjacency among the keys present in this eval.
+    """Compute the fraction of ordered pairs of present keys that are adjacent, as a chance baseline.
 
     Args:
         y_true: True class indices, int array (N,).
@@ -187,30 +181,18 @@ def _adjacent_pair_baseline(y_true, y_pred, labels, coords, threshold):
         threshold: Maximum key-width distance counted as "adjacent".
 
     Returns:
-        Fraction of adjacent pairs among the distinct labels present in
-        y_true/y_pred that have a known keyboard position. 0.0 if fewer than
-        two such labels are present.
+        Fraction of adjacent pairs among the distinct labels in y_true and
+        y_pred that have a known keyboard position; 0.0 if fewer than two do.
     """
-    present = [c for c in np.unique(np.concatenate([y_true, y_pred]))
+    present = [int(c) for c in np.unique(np.concatenate([y_true, y_pred]))
                if labels[int(c)] in coords]
-    pairs = adj_pairs = 0
-    for a in present:
-        for b in present:
-            if a == b:
-                continue
-            d = _keyboard_distance(coords, labels, int(a), int(b))
-            if d is None:
-                continue
-            pairs += 1
-            if d <= threshold:
-                adj_pairs += 1
-    return (adj_pairs / pairs) if pairs else 0.0
+    dists = [_keyboard_distance(coords, labels, a, b)
+             for a, b in itertools.permutations(present, 2)]
+    return sum(d <= threshold for d in dists) / len(dists) if dists else 0.0
 
 
 def adjacency_analysis(y_true, y_pred, labels, threshold=ADJ_THRESHOLD):
-    """Check whether prediction errors cluster on physically nearby keys.
-
-    A frac_adjacent well above baseline matches the paper's finding.
+    """Measure how often prediction errors land on a physically adjacent key, against a chance baseline.
 
     Args:
         y_true: True class indices, int array (N,).
@@ -243,9 +225,7 @@ def adjacency_analysis(y_true, y_pred, labels, threshold=ADJ_THRESHOLD):
 # Confusion-matrix PNG  (row-normalised heatmap, stdlib zlib encoder)
 # ----------------------------------------------------------------------------
 def _colormap(v):
-    """Map a value in [0, 1] to an RGB heatmap color.
-
-    Uses a black -> red -> yellow ramp.
+    """Map a value in [0, 1] to a black, red, yellow heatmap color.
 
     Args:
         v: Value to map; clamped to [0, 1].
@@ -256,16 +236,25 @@ def _colormap(v):
     anchors = np.array([[0, 0, 0], [200, 50, 30], [255, 255, 180]], dtype=np.float64)
     pos = np.array([0.0, 0.5, 1.0])
     v = float(np.clip(v, 0.0, 1.0))
-    r = np.interp(v, pos, anchors[:, 0])
-    g = np.interp(v, pos, anchors[:, 1])
-    b = np.interp(v, pos, anchors[:, 2])
-    return int(round(r)), int(round(g)), int(round(b))
+    return tuple(int(round(np.interp(v, pos, anchors[:, ch]))) for ch in range(3))
+
+
+def _png_chunk(tag, data):
+    """Frame data as a PNG chunk with its length prefix and CRC.
+
+    Args:
+        tag: Four-byte chunk type, such as b"IHDR".
+        data: Chunk payload bytes.
+
+    Returns:
+        The encoded chunk bytes.
+    """
+    crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
 
 
 def _write_png(path, rgb):
-    """Write an RGB image array to disk as a PNG.
-
-    Uses only the stdlib zlib and struct modules. No imaging library is required.
+    """Write an RGB image array to disk as a PNG using only zlib and struct.
 
     Args:
         path: Output file path.
@@ -273,33 +262,19 @@ def _write_png(path, rgb):
     """
     rgb = np.ascontiguousarray(rgb, dtype=np.uint8)
     h, w, _ = rgb.shape
+    filter_bytes = np.zeros((h, 1), dtype=np.uint8)   # filter type 0 (none) on every scanline
+    raw = np.concatenate([filter_bytes, rgb.reshape(h, w * 3)], axis=1).tobytes()
 
-    def chunk(tag, data):
-        out = struct.pack(">I", len(data)) + tag + data
-        return out + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-
-    # Each scanline is prefixed with a filter-type byte (0 = none).
-    raw = bytearray()
-    for row in range(h):
-        raw.append(0)
-        raw.extend(rgb[row].tobytes())
-
-    sig = b"\x89PNG\r\n\x1a\n"
     ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)  # 8-bit, colour type 2 (RGB)
-    idat = zlib.compress(bytes(raw), 9)
     with open(path, "wb") as f:
-        f.write(sig)
-        f.write(chunk(b"IHDR", ihdr))
-        f.write(chunk(b"IDAT", idat))
-        f.write(chunk(b"IEND", b""))
+        f.write(b"\x89PNG\r\n\x1a\n")
+        f.write(_png_chunk(b"IHDR", ihdr))
+        f.write(_png_chunk(b"IDAT", zlib.compress(raw, 9)))
+        f.write(_png_chunk(b"IEND", b""))
 
 
 def save_confusion_png(cm, path, cell=12):
-    """Render a row-normalized confusion matrix as a PNG heatmap.
-
-    Each row is normalized by its support, keeping the diagonal comparable
-    across classes even on an imbalanced held-out set. Rows with zero support
-    stay black.
+    """Render a confusion matrix, each row normalized by its support, as a PNG heatmap.
 
     Args:
         cm: Confusion matrix, shape (n_classes, n_classes).
@@ -309,17 +284,11 @@ def save_confusion_png(cm, path, cell=12):
     Returns:
         The path the PNG was written to.
     """
-    n = cm.shape[0]
     row_tot = cm.sum(axis=1, keepdims=True)
     norm = np.divide(cm, row_tot, out=np.zeros(cm.shape, dtype=np.float64),
                      where=row_tot > 0)
-
-    img = np.zeros((n * cell, n * cell, 3), dtype=np.uint8)
-    for t in range(n):
-        for p in range(n):
-            r, g, b = _colormap(norm[t, p])
-            img[t * cell:(t + 1) * cell, p * cell:(p + 1) * cell] = (r, g, b)
-    _write_png(path, img)
+    colors = np.array([[_colormap(v) for v in row] for row in norm], dtype=np.uint8)
+    _write_png(path, np.repeat(np.repeat(colors, cell, axis=0), cell, axis=1))
     return path
 
 
@@ -327,7 +296,7 @@ def save_confusion_png(cm, path, cell=12):
 # Prediction
 # ----------------------------------------------------------------------------
 def predict(X, model_kind, state_dict, num_classes, device="cpu", batch_size=64):
-    """Run a checkpointed model over a batch of images and return predicted labels.
+    """Run a checkpointed model over a set of images and return the predicted class indices.
 
     Args:
         X: Images, float array (N, 64, 64).
@@ -350,7 +319,7 @@ def predict(X, model_kind, state_dict, num_classes, device="cpu", batch_size=64)
     with torch.no_grad():
         for start in range(0, len(X), batch_size):
             xb = np.ascontiguousarray(X[start:start + batch_size], dtype=np.float32)
-            xb = torch.from_numpy(xb).unsqueeze(1).to(device)   # (b,1,64,64)
+            xb = torch.from_numpy(xb).unsqueeze(1).to(device)
             preds[start:start + batch_size] = model(xb).argmax(dim=1).cpu().numpy()
     return preds
 
@@ -373,22 +342,16 @@ def _load_checkpoint(ckpt_path, device):
     return torch.load(ckpt_path, weights_only=False, map_location=device)
 
 
-def _check_dataset_contract(ckpt, X, Y, labels):
-    """Verify the dataset still matches the one the checkpoint was trained on.
+def _check_hash(ckpt, X, Y):
+    """Check that the dataset's content hash and row count match the checkpoint's.
 
     Args:
         ckpt: Checkpoint dict from _load_checkpoint.
         X: Dataset images, float32 (N, 64, 64).
         Y: Dataset labels, int64 (N,).
-        labels: Ordered list of class names for this dataset.
-
-    Returns:
-        The checkpoint's val_index, as an int64 array of row numbers into
-        X and Y.
 
     Raises:
-        DatasetContractError: If the hash, sample count, label set/order, or
-            val_index range no longer matches the checkpoint.
+        DatasetContractError: If the hash or the sample count differs.
     """
     cur_hash = dataset_hash(X, Y)
     if cur_hash != ckpt["data_hash"]:
@@ -406,8 +369,25 @@ def _check_dataset_contract(ckpt, X, Y, labels):
             f"n_samples mismatch: checkpoint={ckpt['n_samples']} dataset={len(X)}"
         )
 
-    # Labels should match too; the checkpoint's ordering is authoritative for
-    # the model's output units.
+
+def _check_dataset_contract(ckpt, X, Y, labels):
+    """Verify the dataset is the one the checkpoint was trained on and return its val_index.
+
+    Args:
+        ckpt: Checkpoint dict from _load_checkpoint.
+        X: Dataset images, float32 (N, 64, 64).
+        Y: Dataset labels, int64 (N,).
+        labels: Ordered list of class names for this dataset.
+
+    Returns:
+        The checkpoint's val_index, as an int64 array of row numbers into
+        X and Y.
+
+    Raises:
+        DatasetContractError: If the hash, sample count, label order, or
+            val_index range does not match.
+    """
+    _check_hash(ckpt, X, Y)
     ckpt_labels = list(ckpt["labels"])
     if ckpt_labels != list(labels):
         raise DatasetContractError(
@@ -453,11 +433,7 @@ def _score_predictions(Yv, y_pred, labels):
 
 
 def evaluate(data_path, ckpt_path, cm_path="confusion.png", device="cpu", verbose=True):
-    """Evaluate a checkpoint on its own stored held-out split.
-
-    Verifies the dataset still matches the checkpoint's hash before running
-    inference. Computes accuracy, per-key precision/recall/F1, and the
-    adjacent-key clustering check.
+    """Score a checkpoint on its own stored held-out split, after checking the dataset matches it.
 
     Args:
         data_path: Path to a dataset .npz written by features.py.
@@ -489,16 +465,9 @@ def evaluate(data_path, ckpt_path, cm_path="confusion.png", device="cpu", verbos
     cm_written = save_confusion_png(scored["confusion"], cm_path) if cm_path else None
 
     results = {
-        "accuracy": scored["accuracy"],
-        "macro_f1": scored["macro_f1"],
+        **scored,
         "n_val": int(len(Yv)),
         "labels": labels,
-        "confusion": scored["confusion"],
-        "precision": scored["precision"],
-        "recall": scored["recall"],
-        "f1": scored["f1"],
-        "support": scored["support"],
-        "adjacency": scored["adjacency"],
         "cm_path": cm_written,
         "model_kind": ckpt["model_kind"],
         "ckpt_epoch": ckpt.get("epoch"),
@@ -521,7 +490,7 @@ def _print_summary_header(r):
 
 
 def _print_per_key_table(r):
-    """Print the per-key precision/recall/F1/support table of an evaluation report.
+    """Print the per-key precision, recall, F1, and support table for the classes present.
 
     Args:
         r: Results dict as returned by evaluate().
@@ -571,7 +540,7 @@ def _print_report(r):
 # CLI
 # ----------------------------------------------------------------------------
 def build_parser():
-    """Build the command-line argument parser for the evaluation CLI.
+    """Build the argument parser for the evaluation CLI.
 
     Returns:
         Configured argparse.ArgumentParser.
@@ -580,17 +549,14 @@ def build_parser():
     p.add_argument("--data", default="dataset.npz", help="dataset .npz (must be the same pool the checkpoint was trained on)")
     p.add_argument("--ckpt", default="checkpoint.pt", help="checkpoint .pt from train.py")
     p.add_argument("--cm", default="confusion.png", help="confusion-matrix PNG output path ('' to skip)")
-    # cpu is the default here, unlike train.py. CPU and CUDA inference differ
-    # by about 1e-4 in the logits, enough to flip an argmax on a near-tied
-    # sample. An `auto` default would make accuracy depend on whether a GPU
-    # happened to be visible.
+    # cpu by default: CPU and CUDA logits differ by about 1e-4, enough to flip a near-tied argmax.
     p.add_argument("--device", default="cpu",
                    help="cpu (default, for a stable published number), auto, cuda, or cuda:N")
     return p
 
 
 def main(argv=None):
-    """Run the evaluation CLI.
+    """Evaluate a checkpoint from command-line arguments and print the report.
 
     Args:
         argv: Argument list to parse; defaults to sys.argv when None.
@@ -605,8 +571,6 @@ def main(argv=None):
         if not os.path.isfile(path):
             print(f"error: {what} not found: {path}", file=sys.stderr)
             return 2
-    # Resolved outside the try block below. A device problem is not a
-    # hash-guard failure, so it must not print under the `REFUSED:` banner.
     try:
         device = resolve_device(args.device, verbose=False)
     except RuntimeError as e:
@@ -616,13 +580,9 @@ def main(argv=None):
     try:
         evaluate(args.data, args.ckpt, cm_path=(args.cm or None), device=device)
     except DatasetContractError as e:
-        # Exit code 1 plus `REFUSED:` means this dataset is not the one the
-        # checkpoint was trained on.
         print(f"REFUSED: {e}", file=sys.stderr)
         return 1
     except RuntimeError as e:
-        # Everything else (OOM, bad device ordinal, corrupt checkpoint) is a
-        # plain failure, not the hash guard firing. Do not print it as REFUSED.
         print(f"error: {e}", file=sys.stderr)
         return 2
     return 0

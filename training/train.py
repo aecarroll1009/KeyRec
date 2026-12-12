@@ -2,9 +2,6 @@
 
 Trains one of the file-3 classifiers on the file-2 dataset (.npz of 64x64
 log-mel images) and saves the best-val checkpoint.
-
-See each function's docstring for hyperparameters, device resolution, and
-reproducibility details.
 """
 
 import argparse
@@ -12,6 +9,7 @@ import hashlib
 import os
 import re
 import sys
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -24,6 +22,7 @@ BATCH_SIZE = 16
 VAL_FRAC = 0.2
 GRAD_CLIP_NORM = 1.0
 MIN_LR_FACTOR = 0.0       # linear anneal endpoint (fraction of MAX_LR at last epoch)
+EVAL_BATCH_SIZE = 64
 
 
 # ----------------------------------------------------------------------------
@@ -33,11 +32,10 @@ def device_index(spec):
     """Return the GPU ordinal named by a device spec.
 
     Args:
-        spec: a device spec such as 'cpu', 'cuda', or 'cuda:N'.
+        spec: A device spec such as 'cpu', 'cuda', or 'cuda:N'.
 
     Returns:
-        The integer N for 'cuda:N'; None for 'cuda' (torch's current
-        device) or 'cpu'.
+        The integer N for 'cuda:N'; None for 'cuda' or 'cpu'.
     """
     spec = str(spec).strip().lower()
     if spec.startswith("cuda:"):
@@ -46,45 +44,40 @@ def device_index(spec):
 
 
 def _resolve_auto_device(cuda_ready, cuda_built, verbose):
-    """Pick cuda or cpu for an 'auto' device spec.
+    """Pick cuda when it is usable, otherwise cpu, for an 'auto' device spec.
 
     Args:
         cuda_ready: True if a CUDA device is visible and usable.
         cuda_built: True if this torch build includes CUDA support.
-        verbose: print the reason when auto resolves to cpu.
+        verbose: Print the reason when auto resolves to cpu.
 
     Returns:
         'cuda' or 'cpu'.
     """
     spec = "cuda" if cuda_ready else "cpu"
     if verbose and spec == "cpu":
-        why = ("torch is the CPU-only build" if not cuda_built
-               else "no CUDA device is visible")
+        why = "torch is the CPU-only build" if not cuda_built else "no CUDA device is visible"
         print(f"device: auto -> cpu ({why})")
     return spec
 
 
-def _validate_cuda_spec(spec, cuda_built, torch):
-    """Validate an explicit cuda/cuda:N device spec.
-
-    Raises RuntimeError on a bad spec, a CPU-only torch build, no visible
-    CUDA device, or a bad ordinal. A silent CPU fallback would look like a
-    hung job.
+def _validate_cuda_spec(spec, cuda_built):
+    """Check that an explicit cuda or cuda:N spec names a GPU this machine can use.
 
     Args:
-        spec: normalized spec string, already known not to be 'auto' or
-            'cpu'.
+        spec: Normalized spec string, already known not to be 'auto' or 'cpu'.
         cuda_built: True if this torch build includes CUDA support.
-        torch: the imported torch module.
 
     Raises:
-        RuntimeError: one specific reason per failure case.
+        RuntimeError: If the spec is malformed, torch is the CPU-only build,
+            no CUDA device is visible, or the ordinal is out of range.
     """
+    import torch
+
     if spec != "cuda" and not re.fullmatch(r"cuda:\d+", spec):
         raise RuntimeError(
             f"unrecognised device {spec!r}; expected 'auto', 'cpu', 'cuda', or 'cuda:N'"
         )
-
     if not cuda_built:
         raise RuntimeError(
             f"--device {spec} requested but torch {torch.__version__} is the "
@@ -100,11 +93,7 @@ def _validate_cuda_spec(spec, cuda_built, torch):
             "`nvidia-smi` and that the driver supports this CUDA version."
         )
 
-    # Validating the ordinal here means a bad --device value fails
-    # immediately with a specific message, rather than surfacing much later
-    # as a torch "invalid device ordinal" traceback wherever the device is
-    # first touched -- in evaluate.py that is inside the try block that
-    # prints the dataset-hash "REFUSED" banner.
+    # Checked here so a bad ordinal fails with this message instead of a torch traceback later.
     idx = device_index(spec)
     n_gpu = torch.cuda.device_count()
     if idx is not None and idx >= n_gpu:
@@ -114,15 +103,14 @@ def _validate_cuda_spec(spec, cuda_built, torch):
         )
 
 
-def _print_cuda_device(spec, torch):
-    """Print the resolved GPU's name, memory, and torch/CUDA versions.
+def _print_cuda_device(spec):
+    """Print the requested GPU's name, memory, and the torch and CUDA versions.
 
     Args:
-        spec: the validated cuda/cuda:N spec.
-        torch: the imported torch module.
+        spec: A validated 'cuda' or 'cuda:N' spec.
     """
-    # Name the ordinal that was asked for, not current_device() -- naming
-    # GPU 0 while running on GPU 1 is worse than printing nothing.
+    import torch
+
     idx = device_index(spec)
     shown = idx if idx is not None else torch.cuda.current_device()
     free_b, total_b = torch.cuda.mem_get_info(shown)
@@ -132,58 +120,46 @@ def _print_cuda_device(spec, torch):
 
 
 def resolve_device(spec="auto", verbose=True):
-    """Resolve a device spec to a concrete torch device string, failing loudly.
-
-    'auto' picks cuda when it is actually usable, else cpu. Anything else
-    must be exactly 'cpu', 'cuda', or 'cuda:N' with N a real GPU on this
-    box.
+    """Resolve a device spec to a concrete torch device string, raising instead of falling back.
 
     Args:
-        spec: 'auto', 'cpu', 'cuda', or 'cuda:N'. None is treated as
-            'auto'.
-        verbose: print the resolved device (and, for an explicit cuda
-            spec, its name and free/total memory).
+        spec: 'auto', 'cpu', 'cuda', or 'cuda:N'. None means 'auto'; an
+            empty string is rejected.
+        verbose: Print the resolved device, and for cuda its name and memory.
 
     Returns:
-        The resolved device string ('cpu', 'cuda', or 'cuda:N').
+        The resolved device string: 'cpu', 'cuda', or 'cuda:N'.
 
     Raises:
-        RuntimeError: spec is malformed, or names a CUDA device that is
-            not actually available.
+        RuntimeError: If spec is malformed or names a CUDA device that is
+            not available.
     """
     import torch
 
-    # None (the library default) means auto; an empty string is a typo and
-    # falls through to the validation below rather than being coerced to
-    # auto.
     spec = "auto" if spec is None else str(spec).strip().lower()
     cuda_built = torch.version.cuda is not None
     cuda_ready = cuda_built and torch.cuda.is_available()
 
     if spec == "auto":
         spec = _resolve_auto_device(cuda_ready, cuda_built, verbose)
-
     if spec == "cpu":
         return spec
 
-    _validate_cuda_spec(spec, cuda_built, torch)
+    _validate_cuda_spec(spec, cuda_built)
     if verbose:
-        _print_cuda_device(spec, torch)
+        _print_cuda_device(spec)
     return spec
 
 
 # ----------------------------------------------------------------------------
-# Dataset content hash -- the checkpoint <-> dataset contract (File 5 checks it)
+# Dataset content hash, checked by evaluate.py against each checkpoint
 # ----------------------------------------------------------------------------
 def dataset_hash(X, Y):
-    """Compute a SHA-256 digest over the raw bytes of X (float32) and Y (int64).
-
-    Changes if the images, labels, or row order change. evaluate.py uses
-    this to detect a stale val_index.
+    """Compute a SHA-256 digest of X (as float32) and Y (as int64) that changes with content or row order.
 
     Args:
-        X: array of images.
-        Y: array of integer labels.
+        X: Array of images.
+        Y: Array of integer labels.
 
     Returns:
         Hex-encoded SHA-256 digest string.
@@ -198,18 +174,15 @@ def dataset_hash(X, Y):
 # Per-class stratified split
 # ----------------------------------------------------------------------------
 def stratified_split(Y, val_frac=VAL_FRAC, seed=0):
-    """Split indices into train/val with every class represented in both.
-
-    Each class is shuffled and a val_frac slice goes to val. A class with
-    only one sample stays entirely in train.
+    """Split indices into train and val per class, keeping single-sample classes entirely in train.
 
     Args:
-        Y: array of integer labels.
-        val_frac: target fraction of each class held out for validation.
-        seed: seed for the shuffle.
+        Y: Array of integer labels.
+        val_frac: Target fraction of each class held out for validation.
+        seed: Seed for the shuffle.
 
     Returns:
-        (train_index, val_index), each a sorted int64 array.
+        Tuple (train_index, val_index), each a sorted int64 array.
     """
     rng = np.random.default_rng(seed)
     Y = np.asarray(Y)
@@ -218,10 +191,9 @@ def stratified_split(Y, val_frac=VAL_FRAC, seed=0):
         idx = np.flatnonzero(Y == cls)
         rng.shuffle(idx)
         if len(idx) < 2:
-            train_idx.extend(idx.tolist())      # too few to hold any out
+            train_idx.extend(idx.tolist())
             continue
-        n_val = int(round(val_frac * len(idx)))
-        n_val = min(max(n_val, 1), len(idx) - 1)  # at least 1 each side
+        n_val = min(max(int(round(val_frac * len(idx))), 1), len(idx) - 1)
         val_idx.extend(idx[:n_val].tolist())
         train_idx.extend(idx[n_val:].tolist())
     return np.sort(np.array(train_idx, dtype=np.int64)), np.sort(np.array(val_idx, dtype=np.int64))
@@ -231,271 +203,240 @@ def stratified_split(Y, val_frac=VAL_FRAC, seed=0):
 # On-the-fly augmentation (image space)
 # ----------------------------------------------------------------------------
 def _time_shift_spec(img, rng, max_frac=ft.TIME_SHIFT_FRAC):
-    """Shift a spectrogram image along the time axis, zero-filling the edge.
-
-    Never wraps. A circular roll would corrupt the keystroke's onset.
+    """Shift a spectrogram image along its time axis by a random amount, zero-filling the vacated edge.
 
     Args:
         img: (n_mels, n_frames) spectrogram image.
         rng: numpy Generator to draw the shift from.
-        max_frac: maximum shift as a fraction of n_frames.
+        max_frac: Maximum shift as a fraction of n_frames.
 
     Returns:
-        A new shifted image. Input unchanged.
+        A new shifted image; the input is unchanged.
     """
-    n_mels, n_frames = img.shape
-    max_shift = int(round(max_frac * n_frames))
-    if max_shift == 0:
-        return img.copy()
-    shift = int(rng.integers(-max_shift, max_shift + 1))
-    out = np.zeros_like(img)
-    if shift > 0:
-        out[:, shift:] = img[:, : n_frames - shift]
-    elif shift < 0:
-        out[:, : n_frames + shift] = img[:, -shift:]
-    else:
-        out[:] = img
-    return out
+    return ft.time_shift(img, max_frac=max_frac, rng=rng)
 
 
 def augment_batch(batch, rng):
-    """Apply a fresh zero-padded time-shift and SpecAugment to each image.
+    """Apply a fresh time shift and SpecAugment to each image in a numpy batch.
 
     Args:
         batch: (B, H, W) array of spectrogram images.
         rng: numpy Generator supplying all randomness.
 
     Returns:
-        A new (B, H, W) float32 array. Input unchanged.
+        A new (B, H, W) float32 array; the input is unchanged.
     """
     out = np.empty_like(batch, dtype=np.float32)
     for i in range(batch.shape[0]):
-        img = _time_shift_spec(batch[i], rng)
-        img = ft.spec_augment(img, rng=rng)
-        out[i] = img
+        out[i] = ft.spec_augment(_time_shift_spec(batch[i], rng), rng=rng)
     return out
 
 
-def augment_batch_torch(batch, gen, max_frac=ft.TIME_SHIFT_FRAC,
-                        n_masks=ft.SPECAUG_MASKS_PER_AXIS, frac=ft.SPECAUG_FRAC):
-    """Apply the vectorised on-device port of augment_batch to a (B, H, W) tensor.
-
-    Same semantics as the numpy path: zero-filled time shift, then
-    SpecAugment masking. Uses its own torch Generator, so its RNG stream
-    does not match the numpy path's.
+def _time_shift_torch(batch, gen, max_frac):
+    """Shift every image in a (B, H, W) tensor along W by its own random amount, zero-filling the gap.
 
     Args:
         batch: (B, H, W) tensor of spectrogram images.
-        gen: torch Generator supplying all randomness.
-        max_frac: maximum time shift as a fraction of W.
-        n_masks: number of frequency masks and number of time masks.
-        frac: mask width as a fraction of H (frequency) or W (time).
+        gen: torch Generator to draw the shifts from.
+        max_frac: Maximum shift as a fraction of W.
 
     Returns:
-        A new (B, H, W) tensor. Input unchanged.
+        A new (B, H, W) tensor.
     """
     import torch
 
     B, H, W = batch.shape
-    dev = batch.device
-    cols = torch.arange(W, device=dev).unsqueeze(0)          # (1, W)
-    rows = torch.arange(H, device=dev).unsqueeze(0)          # (1, H)
-
-    # --- zero-filled time shift ---
     max_shift = int(round(max_frac * W))
-    if max_shift > 0:
-        shift = torch.randint(-max_shift, max_shift + 1, (B, 1),
-                              generator=gen, device=dev)
-        src = cols - shift                                   # (B, W)
-        valid = (src >= 0) & (src < W)
-        src = src.clamp(0, W - 1)
-        out = torch.gather(batch, 2, src.unsqueeze(1).expand(B, H, W))
-        out = out * valid.unsqueeze(1)                       # zero fill, no wrap
-    else:
-        out = batch.clone()
+    if max_shift == 0:
+        return batch.clone()
+    shift = torch.randint(-max_shift, max_shift + 1, (B, 1), generator=gen, device=batch.device)
+    src = torch.arange(W, device=batch.device).unsqueeze(0) - shift
+    valid = (src >= 0) & (src < W)
+    out = torch.gather(batch, 2, src.clamp(0, W - 1).unsqueeze(1).expand(B, H, W))
+    return out * valid.unsqueeze(1)
 
-    # --- SpecAugment (mean of the shifted image, as in the numpy path) ---
-    mean_val = out.mean(dim=(1, 2), keepdim=True)            # (B, 1, 1)
-    mask = torch.zeros((B, H, W), dtype=torch.bool, device=dev)
 
-    freq_w = max(1, int(round(frac * H)))
+def _random_bands(batch_size, length, width, n_masks, gen, device):
+    """Mark n_masks random bands of a fixed width along one axis, independently for each image.
+
+    Args:
+        batch_size: Number of images.
+        length: Axis length in bins.
+        width: Band width in bins.
+        n_masks: Number of bands per image.
+        gen: torch Generator to draw band positions from.
+        device: Device for the returned tensor.
+
+    Returns:
+        (batch_size, length) bool tensor, True inside any band.
+    """
+    import torch
+
+    pos = torch.arange(length, device=device).unsqueeze(0)
+    mask = torch.zeros((batch_size, length), dtype=torch.bool, device=device)
     for _ in range(n_masks):
-        f0 = torch.randint(0, max(1, H - freq_w + 1), (B, 1), generator=gen, device=dev)
-        band = (rows >= f0) & (rows < f0 + freq_w)           # (B, H)
-        mask |= band.unsqueeze(2)
+        start = torch.randint(0, max(1, length - width + 1), (batch_size, 1),
+                              generator=gen, device=device)
+        mask |= (pos >= start) & (pos < start + width)
+    return mask
 
-    time_w = max(1, int(round(frac * W)))
-    for _ in range(n_masks):
-        t0 = torch.randint(0, max(1, W - time_w + 1), (B, 1), generator=gen, device=dev)
-        band = (cols >= t0) & (cols < t0 + time_w)           # (B, W)
-        mask |= band.unsqueeze(1)
 
+def augment_batch_torch(batch, gen, max_frac=ft.TIME_SHIFT_FRAC,
+                        n_masks=ft.SPECAUG_MASKS_PER_AXIS, frac=ft.SPECAUG_FRAC):
+    """Apply augment_batch's time shift and SpecAugment on-device, drawing from a torch Generator.
+
+    Args:
+        batch: (B, H, W) tensor of spectrogram images.
+        gen: torch Generator supplying all randomness.
+        max_frac: Maximum time shift as a fraction of W.
+        n_masks: Number of frequency masks and number of time masks.
+        frac: Mask width as a fraction of H (frequency) or W (time).
+
+    Returns:
+        A new (B, H, W) tensor; the input is unchanged.
+    """
+    import torch
+
+    B, H, W = batch.shape
+    out = _time_shift_torch(batch, gen, max_frac)
+    mean_val = out.mean(dim=(1, 2), keepdim=True)
+    freq = _random_bands(B, H, ft.mask_width(frac, H), n_masks, gen, batch.device)
+    time = _random_bands(B, W, ft.mask_width(frac, W), n_masks, gen, batch.device)
+    mask = freq.unsqueeze(2) | time.unsqueeze(1)
     return torch.where(mask, mean_val.expand_as(out), out)
 
 
 # ----------------------------------------------------------------------------
-# Training
+# Run setup
 # ----------------------------------------------------------------------------
-def _accuracy(torch, model, X_sub, Y_sub, device, batch_size=64):
-    """Compute top-1 accuracy over a subset, no augmentation, eval mode.
+def _configure_cuda_backend(deterministic, tf32):
+    """Set cudnn determinism and autotuning, and TF32 only when explicitly requested.
 
     Args:
-        torch: the imported torch module.
-        model: the model to evaluate.
-        X_sub: (N, H, W) numpy array of images, resident on the host.
-        Y_sub: (N,) numpy array of integer labels.
-        device: torch device to run inference on.
-        batch_size: inference batch size.
-
-    Returns:
-        Fraction of X_sub classified correctly. 0.0 if X_sub is empty.
+        deterministic: Use deterministic cudnn kernels with the autotuner off;
+            otherwise turn the autotuner on.
+        tf32: True or False to force TF32 on or off, or None to leave
+            torch's setting untouched.
     """
-    if len(X_sub) == 0:
-        return 0.0
-    model.eval()
-    correct = 0
-    with torch.no_grad():
-        for start in range(0, len(X_sub), batch_size):
-            xb = X_sub[start:start + batch_size]
-            xb = torch.from_numpy(xb).unsqueeze(1).to(device)  # (b,1,64,64)
-            pred = model(xb).argmax(dim=1).cpu().numpy()
-            correct += int((pred == Y_sub[start:start + batch_size]).sum())
-    return correct / len(X_sub)
+    import torch
 
-
-def _accuracy_dev(torch, model, Xv, Yv, batch_size=64):
-    """Compute top-1 accuracy over a val set already resident on-device.
-
-    Same computation as `_accuracy`. Xv/Yv are uploaded once before the
-    epoch loop, and the comparison stays on-device.
-
-    Args:
-        torch: the imported torch module.
-        model: the model to evaluate.
-        Xv: (N, H, W) tensor of images, already on the target device.
-        Yv: (N,) tensor of integer labels, already on the target device.
-        batch_size: inference batch size.
-
-    Returns:
-        Fraction of Xv classified correctly. 0.0 if Xv is empty.
-    """
-    n = Xv.shape[0]
-    if n == 0:
-        return 0.0
-    model.eval()
-    correct = torch.zeros((), dtype=torch.long, device=Xv.device)
-    with torch.no_grad():
-        for start in range(0, n, batch_size):
-            xb = Xv[start:start + batch_size].unsqueeze(1)     # (b,1,64,64)
-            pred = model(xb).argmax(dim=1)
-            correct += (pred == Yv[start:start + batch_size]).sum()
-    return int(correct.item()) / n
-
-
-def _configure_cuda_backend(deterministic, tf32, torch):
-    """Configure cudnn determinism/autotuning and TF32 for a cuda run.
-
-    Deterministic mode disables cudnn's autotuner for bit-reproducible
-    runs, at a speed cost.
-
-    Args:
-        deterministic: use deterministic cudnn kernels, trading speed for
-            reproducibility.
-        tf32: True/False to force TF32 on/off, or None to leave torch's
-            defaults untouched.
-        torch: the imported torch module.
-    """
     if deterministic:
         torch.backends.cudnn.deterministic = True
         torch.backends.cudnn.benchmark = False
     else:
-        # Fixed 64x64 input and a single model shape, so cudnn's autotuner
-        # pays for itself many times over across 1100 epochs.
         torch.backends.cudnn.benchmark = True
-    # TF32 trades mantissa bits for tensor-core throughput on Ampere. Only
-    # touched when explicitly asked; None leaves torch's defaults intact.
     if tf32 is not None:
         torch.backends.cudnn.allow_tf32 = bool(tf32)
         torch.backends.cuda.matmul.allow_tf32 = bool(tf32)
 
 
-def _seed_torch(seed, on_cuda, torch):
-    """Seed torch's RNG so weight init and dropout are reproducible.
-
-    Without this, two runs at the same seed can still land on different
-    accuracies.
+def _seed_torch(seed, on_cuda):
+    """Seed torch's CPU and, if used, CUDA RNGs so weight init and dropout are reproducible.
 
     Args:
-        seed: seed value, shared with the numpy RNG used elsewhere.
-        on_cuda: also seed the CUDA RNG state.
-        torch: the imported torch module.
+        seed: Seed value, shared with the numpy RNG.
+        on_cuda: Also seed the CUDA RNG state.
     """
+    import torch
+
     torch.manual_seed(seed)
     if on_cuda:
         torch.cuda.manual_seed_all(seed)
 
 
-def _stage_val_set(X, Y, val_idx, device, torch):
-    """Upload the validation subset to the target device once.
-
-    Avoids a re-upload every epoch.
+def _to_device(X, Y, device):
+    """Copy an image array and its label array to a torch device.
 
     Args:
-        X: (N, H, W) array of images.
-        Y: (N,) array of integer labels.
-        val_idx: indices of the validation rows.
-        device: target torch device.
-        torch: the imported torch module.
+        X: (N, H, W) float32 array of images.
+        Y: (N,) int64 array of labels.
+        device: Target torch device.
 
     Returns:
-        (Xv, Yv) tensors resident on device.
+        Tuple (X_t, Y_t) of tensors on device.
     """
-    Xv = torch.from_numpy(X[val_idx]).to(device)
-    Yv = torch.from_numpy(Y[val_idx]).to(device)
-    return Xv, Yv
+    import torch
+
+    return torch.from_numpy(X).to(device), torch.from_numpy(Y).to(device)
 
 
-def _stage_gpu_aug_pool(X, Y, device, seed, torch):
-    """Upload the whole training pool to device for the gpu augmentation path.
-
-    The pool is about 11 MB, small enough to fit on device whole.
+def _batch_fetcher(X, Y, device, rng, gpu_aug, seed):
+    """Build a function that turns a batch of row indices into augmented tensors on device.
 
     Args:
-        X: (N, H, W) array of images.
-        Y: (N,) array of integer labels.
-        device: target torch device.
-        seed: seed for the dedicated torch Generator that drives
-            on-device augmentation.
-        torch: the imported torch module.
+        X: (N, H, W) float32 array of images.
+        Y: (N,) int64 array of labels.
+        device: Target torch device.
+        rng: numpy Generator used for augmentation on the cpu path.
+        gpu_aug: Upload the whole pool once and augment on-device with a
+            torch Generator seeded from seed.
+        seed: Seed for the on-device Generator.
 
     Returns:
-        (X_dev, Y_dev, gen): the pool on device, and a torch Generator
-        seeded independently of the numpy RNG.
+        A function mapping an int64 index array to (xb, yb), where xb is
+        (b, 1, H, W) and yb is (b,), both on device.
     """
-    X_dev = torch.from_numpy(X).to(device)
-    Y_dev = torch.from_numpy(Y).to(device)
+    import torch
+
+    if not gpu_aug:
+        def fetch(bidx):
+            """Augment the rows on the host with numpy, then upload them.
+
+            Args:
+                bidx: int64 array of row indices.
+
+            Returns:
+                Tuple (xb, yb) of tensors on device.
+            """
+            xb, yb = _to_device(augment_batch(X[bidx], rng), Y[bidx], device)
+            return xb.unsqueeze(1), yb
+
+        return fetch
+
+    X_dev, Y_dev = _to_device(X, Y, device)
     gen = torch.Generator(device=device)
     gen.manual_seed(seed)
-    return X_dev, Y_dev, gen
+
+    def fetch(bidx):
+        """Index the device-resident pool and augment the rows there.
+
+        Args:
+            bidx: int64 array of row indices.
+
+        Returns:
+            Tuple (xb, yb) of tensors on device.
+        """
+        bt = torch.from_numpy(bidx).to(device)
+        return augment_batch_torch(X_dev[bt], gen).unsqueeze(1), Y_dev[bt]
+
+    return fetch
 
 
-def _build_run_env(device, on_cuda, gpu_aug, seed, torch):
-    """Build the run-provenance dict stored in the checkpoint.
-
-    Records the actual backend state read back from torch, not just what
-    was requested.
+def _build_run_env(device, on_cuda, gpu_aug, seed):
+    """Record the device, versions, and backend settings torch reports for this run.
 
     Args:
-        device: the resolved torch device string.
-        on_cuda: whether device is a cuda device.
-        gpu_aug: whether the gpu augmentation path is in use.
-        seed: the seed used for this run.
-        torch: the imported torch module.
+        device: The resolved torch device string.
+        on_cuda: Whether device is a cuda device.
+        gpu_aug: Whether the on-device augmentation path is in use.
+        seed: The seed used for this run.
 
     Returns:
-        dict of provenance fields, stored under the checkpoint's "run_env"
-        key.
+        Provenance dict, stored under the checkpoint's "run_env" key.
     """
+    import torch
+
+    def cuda_flag(value):
+        """Report a backend flag on cuda runs only.
+
+        Args:
+            value: The flag's current value.
+
+        Returns:
+            bool(value) on a cuda run, otherwise None.
+        """
+        return bool(value) if on_cuda else None
+
     gpu_idx = device_index(device)
     if gpu_idx is None and on_cuda:
         gpu_idx = torch.cuda.current_device()
@@ -505,86 +446,204 @@ def _build_run_env(device, on_cuda, gpu_aug, seed, torch):
         "cuda_version": torch.version.cuda,
         "gpu_name": torch.cuda.get_device_name(gpu_idx) if on_cuda else None,
         "aug": "gpu" if gpu_aug else "cpu",
-        "tf32_cudnn": bool(torch.backends.cudnn.allow_tf32) if on_cuda else None,
-        "tf32_matmul": bool(torch.backends.cuda.matmul.allow_tf32) if on_cuda else None,
-        "cudnn_benchmark": bool(torch.backends.cudnn.benchmark) if on_cuda else None,
-        "cudnn_deterministic": bool(torch.backends.cudnn.deterministic) if on_cuda else None,
+        "tf32_cudnn": cuda_flag(torch.backends.cudnn.allow_tf32),
+        "tf32_matmul": cuda_flag(torch.backends.cuda.matmul.allow_tf32),
+        "cudnn_benchmark": cuda_flag(torch.backends.cudnn.benchmark),
+        "cudnn_deterministic": cuda_flag(torch.backends.cudnn.deterministic),
         "seed": int(seed),
     }
 
 
-def _print_train_header(kind, model, n_samples, train_idx, val_idx, labels,
-                        device, gpu_aug, seed, deterministic, on_cuda, torch):
-    """Print the one-line run summary shown at the start of a verbose run."""
-    print(f"model={kind}  params={count_parameters(model):,}  "
-          f"samples={n_samples}  train={len(train_idx)}  val={len(val_idx)}  "
-          f"classes={len(labels)}  device={device}  "
-          f"aug={'gpu' if gpu_aug else 'cpu'}  seed={seed}"
-          + (f"  tf32(cudnn/matmul)="
-             f"{'on' if torch.backends.cudnn.allow_tf32 else 'off'}/"
-             f"{'on' if torch.backends.cuda.matmul.allow_tf32 else 'off'}"
-             f"  deterministic={'on' if deterministic else 'off'}"
-             if on_cuda else ""))
-
-
-def _run_train_epoch(model, opt, X, Y, train_idx, batch_size, rng, device,
-                     gpu_aug, X_dev, Y_dev, gen, torch, Fnn):
-    """Run one training epoch over a shuffled permutation of train_idx.
-
-    Only epoch 0 uses the same batch order between the cpu and gpu
-    augmentation paths. Later epochs diverge.
+def _checkpoint_meta(kind, labels, train_idx, val_idx, X, Y, run_env):
+    """Collect the checkpoint fields that stay fixed for a whole run.
 
     Args:
-        model: the model being trained, already in train mode.
-        opt: the optimizer.
-        X: (N, H, W) array of images (used on the cpu augmentation path).
-        Y: (N,) array of integer labels (used on the cpu augmentation
-            path).
-        train_idx: indices eligible for this epoch.
-        batch_size: training batch size.
-        rng: numpy Generator for the batch permutation, and for cpu
-            augmentation when gpu_aug is False.
-        device: target torch device.
-        gpu_aug: use the on-device augmentation path.
-        X_dev: training pool resident on device (gpu_aug only).
-        Y_dev: training labels resident on device (gpu_aug only).
-        gen: torch Generator driving on-device augmentation (gpu_aug
-            only).
-        torch: the imported torch module.
-        Fnn: torch.nn.functional.
+        kind: Model architecture name.
+        labels: Class names, indexed by label id.
+        train_idx: Training row indices.
+        val_idx: Validation row indices.
+        X: The full training pool's images.
+        Y: The full training pool's labels.
+        run_env: Provenance dict from _build_run_env.
 
     Returns:
-        The final batch's loss tensor, for logging.
+        Dict with model_kind, labels, val_index, train_index, data_hash,
+        n_samples, and run_env.
     """
-    perm = rng.permutation(train_idx)
-    for start in range(0, len(perm), batch_size):
-        bidx = perm[start:start + batch_size]
-        if gpu_aug:
-            bt = torch.from_numpy(bidx).to(device)
-            xb = augment_batch_torch(X_dev[bt], gen).unsqueeze(1)  # (b,1,64,64)
-            yb = Y_dev[bt]
-        else:
-            xb = augment_batch(X[bidx], rng)                    # fresh aug each epoch
-            xb = torch.from_numpy(xb).unsqueeze(1).to(device)   # (b,1,64,64)
-            yb = torch.from_numpy(Y[bidx]).to(device)
+    return {
+        "model_kind": kind,
+        "labels": list(labels),
+        "val_index": np.array(val_idx, dtype=np.int64),
+        "train_index": np.array(train_idx, dtype=np.int64),
+        "data_hash": dataset_hash(X, Y),
+        "n_samples": int(X.shape[0]),
+        "run_env": run_env,
+    }
 
-        opt.zero_grad()
-        loss = Fnn.cross_entropy(model(xb), yb)
+
+def _print_train_header(model, meta):
+    """Print the one-line run summary shown at the start of a verbose run.
+
+    Args:
+        model: The model being trained.
+        meta: Run metadata from _checkpoint_meta.
+    """
+    env = meta["run_env"]
+    line = (f"model={meta['model_kind']}  params={count_parameters(model):,}  "
+            f"samples={meta['n_samples']}  train={len(meta['train_index'])}  "
+            f"val={len(meta['val_index'])}  classes={len(meta['labels'])}  "
+            f"device={env['device']}  aug={env['aug']}  seed={env['seed']}")
+    if env["device"].startswith("cuda"):
+        line += (f"  tf32(cudnn/matmul)={_on_off(env['tf32_cudnn'])}/{_on_off(env['tf32_matmul'])}"
+                 f"  deterministic={_on_off(env['cudnn_deterministic'])}")
+    print(line)
+
+
+def _on_off(flag):
+    """Return "on" or "off" for a boolean flag.
+
+    Args:
+        flag: Value to describe.
+
+    Returns:
+        "on" if flag is truthy, otherwise "off".
+    """
+    return "on" if flag else "off"
+
+
+# ----------------------------------------------------------------------------
+# Training loop
+# ----------------------------------------------------------------------------
+@dataclass
+class _Run:
+    """The model, optimizer, data, and metadata one training run's epoch loop works on.
+
+    Attributes:
+        model: The model being trained.
+        opt: Its optimizer.
+        fetch: Function from _batch_fetcher.
+        rng: numpy Generator for batch order and cpu augmentation.
+        train_idx: Training row indices.
+        Xv: Validation images on device.
+        Yv: Validation labels on device.
+        meta: Fixed checkpoint fields from _checkpoint_meta.
+    """
+
+    model: object
+    opt: object
+    fetch: object
+    rng: np.random.Generator
+    train_idx: np.ndarray
+    Xv: object
+    Yv: object
+    meta: dict
+
+
+def _annealed_lr(epoch, epochs, lr, min_lr_factor):
+    """Return the linearly annealed learning rate for an epoch, decaying from lr toward lr * min_lr_factor.
+
+    Args:
+        epoch: Epoch index, starting at 0.
+        epochs: Total number of epochs; dividing by it keeps the last epoch's rate above the floor.
+        lr: Learning rate at epoch 0.
+        min_lr_factor: Fraction of lr the anneal decays toward.
+
+    Returns:
+        The learning rate for this epoch.
+    """
+    factor = 1.0 - (1.0 - min_lr_factor) * (epoch / epochs)
+    return lr * max(factor, min_lr_factor)
+
+
+def _run_train_epoch(run, batch_size):
+    """Train for one pass over a fresh shuffle of the training rows.
+
+    Args:
+        run: The _Run being trained.
+        batch_size: Training batch size.
+
+    Returns:
+        The final batch's loss tensor.
+    """
+    import torch
+    import torch.nn.functional as Fnn
+
+    run.model.train()
+    perm = run.rng.permutation(run.train_idx)
+    for start in range(0, len(perm), batch_size):
+        xb, yb = run.fetch(perm[start:start + batch_size])
+        run.opt.zero_grad()
+        loss = Fnn.cross_entropy(run.model(xb), yb)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP_NORM)
-        opt.step()
+        torch.nn.utils.clip_grad_norm_(run.model.parameters(), GRAD_CLIP_NORM)
+        run.opt.step()
     return loss
 
 
-def _record_epoch(history, epoch, loss, val_acc, cur_lr):
-    """Append one epoch's metrics to the running training history.
+def _accuracy(model, Xv, Yv, batch_size=EVAL_BATCH_SIZE):
+    """Compute top-1 accuracy in eval mode over images and labels already on the model's device.
 
     Args:
-        history: dict of per-epoch lists, updated in place.
-        epoch: epoch index.
-        loss: final training-batch loss tensor for this epoch.
-        val_acc: validation accuracy for this epoch.
-        cur_lr: learning rate used this epoch.
+        model: The model to evaluate.
+        Xv: (N, H, W) tensor of images.
+        Yv: (N,) tensor of integer labels.
+        batch_size: Inference batch size.
+
+    Returns:
+        Fraction of Xv classified correctly; 0.0 if Xv is empty.
+    """
+    import torch
+
+    n = Xv.shape[0]
+    if n == 0:
+        return 0.0
+    model.eval()
+    correct = torch.zeros((), dtype=torch.long, device=Xv.device)
+    with torch.no_grad():
+        for start in range(0, n, batch_size):
+            pred = model(Xv[start:start + batch_size].unsqueeze(1)).argmax(dim=1)
+            correct += (pred == Yv[start:start + batch_size]).sum()
+    return int(correct.item()) / n
+
+
+def _build_checkpoint(model, meta, epoch, val_acc):
+    """Snapshot the model's weights on the CPU together with the run metadata.
+
+    Args:
+        model: The model to snapshot.
+        meta: Fixed checkpoint fields from _checkpoint_meta.
+        epoch: Epoch this checkpoint was taken at.
+        val_acc: Validation accuracy at this epoch.
+
+    Returns:
+        Checkpoint dict with state_dict, epoch, val_acc, and every key in meta.
+    """
+    state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    return {**meta, "state_dict": state, "epoch": epoch, "val_acc": float(val_acc)}
+
+
+def _save(ckpt, out_path):
+    """Write a checkpoint with torch.save, or do nothing if out_path is falsy.
+
+    Args:
+        ckpt: Checkpoint dict.
+        out_path: Destination path, or None or "" to skip.
+    """
+    import torch
+
+    if out_path:
+        torch.save(ckpt, out_path)
+
+
+def _record_epoch(history, epoch, loss, val_acc, cur_lr):
+    """Append one epoch's metrics to the training history.
+
+    Args:
+        history: Dict of per-epoch lists, updated in place.
+        epoch: Epoch index.
+        loss: Final training-batch loss tensor for this epoch.
+        val_acc: Validation accuracy for this epoch.
+        cur_lr: Learning rate used this epoch.
     """
     history["epoch"].append(int(epoch))
     history["loss"].append(float(loss.detach()))
@@ -592,52 +651,62 @@ def _record_epoch(history, epoch, loss, val_acc, cur_lr):
     history["lr"].append(float(cur_lr))
 
 
-def _build_checkpoint(kind, model, labels, val_idx, train_idx, data_h,
-                      n_samples, epoch, val_acc, run_env):
-    """Assemble the checkpoint dict for the current best-val epoch.
+def _maybe_print_progress(epoch, epochs, history, best_acc, verbose):
+    """Print the latest epoch's metrics about 20 times over a run, and on the last epoch.
 
     Args:
-        kind: model architecture name.
-        model: the model to snapshot.
-        labels: class names, indexed by label id.
-        val_idx: validation row indices.
-        train_idx: training row indices.
-        data_h: dataset_hash(X, Y) for the training pool.
-        n_samples: total row count in the training pool.
-        epoch: epoch this checkpoint was taken at.
-        val_acc: validation accuracy at this epoch.
-        run_env: provenance dict from _build_run_env.
+        epoch: Epoch index.
+        epochs: Total number of epochs.
+        history: Training history, whose last entry is this epoch.
+        best_acc: Best validation accuracy so far.
+        verbose: Print nothing when False.
+    """
+    if verbose and (epoch % max(1, epochs // 20) == 0 or epoch == epochs - 1):
+        print(f"  epoch {epoch:4d}/{epochs}  loss={history['loss'][-1]:.4f}  "
+              f"val_acc={history['val_acc'][-1]:.3f}  best={best_acc:.3f}  "
+              f"lr={history['lr'][-1]:.2e}")
+
+
+def _train_loop(run, lr_schedule, batch_size, out_path, verbose):
+    """Train for one epoch per learning rate in lr_schedule, saving a checkpoint whenever val accuracy ties or beats the best.
+
+    Args:
+        run: The _Run to train.
+        lr_schedule: Learning rate for each epoch.
+        batch_size: Training batch size.
+        out_path: Checkpoint path, or falsy to skip saving.
+        verbose: Print periodic progress lines.
 
     Returns:
-        dict with the model state and enough metadata for evaluate.py to
-        verify it against the dataset that produced it (see dataset_hash).
+        Tuple (best_acc, best_ckpt, history). history holds per-epoch lists
+        of epoch, loss, val_acc, and lr.
     """
-    return {
-        "model_kind": kind,
-        "state_dict": {k: v.detach().cpu().clone() for k, v in model.state_dict().items()},
-        "labels": list(labels),
-        "val_index": np.array(val_idx, dtype=np.int64),
-        "train_index": np.array(train_idx, dtype=np.int64),
-        "data_hash": data_h,
-        "n_samples": int(n_samples),
-        "epoch": epoch,
-        "val_acc": float(val_acc),
-        # Run provenance -- which machine/precision/aug path produced this
-        # number. Extra keys, ignored by evaluate.py, but a run that ends
-        # up in a write-up should be self-describing.
-        "run_env": run_env,
-    }
+    epochs = len(lr_schedule)
+    best_acc, best_ckpt = -1.0, None
+    history = {"epoch": [], "loss": [], "val_acc": [], "lr": []}
+    for epoch, cur_lr in enumerate(lr_schedule):
+        for group in run.opt.param_groups:
+            group["lr"] = cur_lr
+        loss = _run_train_epoch(run, batch_size)
+        val_acc = _accuracy(run.model, run.Xv, run.Yv)
+        _record_epoch(history, epoch, loss, val_acc, cur_lr)
 
-
-def _maybe_print_progress(epoch, epochs, loss, val_acc, best_acc, cur_lr, verbose):
-    """Print a progress line roughly 20 times over the run, plus the last epoch."""
-    if verbose and (epoch % max(1, epochs // 20) == 0 or epoch == epochs - 1):
-        print(f"  epoch {epoch:4d}/{epochs}  loss={float(loss.detach()):.4f}  "
-              f"val_acc={val_acc:.3f}  best={best_acc:.3f}  lr={cur_lr:.2e}")
+        if val_acc >= best_acc:
+            best_acc = val_acc
+            best_ckpt = _build_checkpoint(run.model, run.meta, epoch, val_acc)
+            _save(best_ckpt, out_path)
+        _maybe_print_progress(epoch, epochs, history, best_acc, verbose)
+    return best_acc, best_ckpt, history
 
 
 def _print_train_summary(history, best_acc, out_path):
-    """Print the final best-accuracy line and the last-100-epoch optimism gap."""
+    """Print the best accuracy and the last 100 epochs' mean and max val accuracy.
+
+    Args:
+        history: Training history from _train_loop.
+        best_acc: Best validation accuracy.
+        out_path: Where the checkpoint was saved.
+    """
     tail = history["val_acc"][-100:]
     print(f"best val_acc={best_acc:.3f}  saved -> {out_path}")
     if tail:
@@ -645,127 +714,93 @@ def _print_train_summary(history, best_acc, out_path):
               f"max {float(np.max(tail)):.3f} -- the gap to `best` is selection optimism)")
 
 
+def _prepare_run(X, Y, labels, kind, lr, val_frac, seed, device, gpu_aug):
+    """Split the data, seed the RNGs, and build the model, optimizer, and data feeds for a run.
+
+    Args:
+        X: (N, H, W) float32 array of images.
+        Y: (N,) int64 array of labels.
+        labels: Class names, indexed by label id.
+        kind: Model architecture, passed to build_model.
+        lr: Initial learning rate.
+        val_frac: Fraction of each class held out for validation.
+        seed: Seeds the split, numpy augmentation, and torch.
+        device: A resolved torch device string.
+        gpu_aug: Use the on-device augmentation path.
+
+    Returns:
+        A _Run ready for _train_loop.
+    """
+    import torch
+
+    on_cuda = str(device).startswith("cuda")
+    train_idx, val_idx = stratified_split(Y, val_frac, seed)
+    rng = np.random.default_rng(seed)
+    _seed_torch(seed, on_cuda)
+
+    model = build_model(kind, num_classes=len(labels)).to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=lr)
+    Xv, Yv = _to_device(X[val_idx], Y[val_idx], device)
+    fetch = _batch_fetcher(X, Y, device, rng, gpu_aug, seed)
+
+    run_env = _build_run_env(device, on_cuda, gpu_aug, seed)
+    meta = _checkpoint_meta(kind, labels, train_idx, val_idx, X, Y, run_env)
+    return _Run(model, opt, fetch, rng, train_idx, Xv, Yv, meta)
+
+
 def train_model(X, Y, labels, kind="cnn", epochs=EPOCHS, batch_size=BATCH_SIZE,
                 lr=MAX_LR, val_frac=VAL_FRAC, seed=0, device="cpu",
                 out_path="checkpoint.pt", min_lr_factor=MIN_LR_FACTOR, verbose=True,
                 aug="cpu", tf32=None, deterministic=False):
-    """Train `kind` on (X, Y) and save the best-val checkpoint to out_path.
+    """Train a classifier on (X, Y) and save the best-val checkpoint, with the full history, to out_path.
 
-    Device is assumed already resolved. Defaults to cpu for compatibility
-    with existing callers.
-
-    `aug` selects "cpu" (numpy) or "gpu" (on-device, different RNG stream)
-    augmentation. "gpu" falls back to "cpu" on a cpu device.
-
-    `seed` seeds numpy (split, cpu augmentation) and torch (weight init,
-    dropout). Same seed and device reproduce bit-for-bit on CPU, and on
-    CUDA only with `deterministic=True`.
+    The same seed and device reproduce a run bit for bit on CPU, and on CUDA
+    when deterministic is True.
 
     Args:
         X: (N, H, W) array of spectrogram images.
         Y: (N,) array of integer labels.
-        labels: class names, indexed by label id.
-        kind: model architecture, passed to build_model.
-        epochs: number of training epochs.
-        batch_size: training batch size.
-        lr: initial (maximum) learning rate.
-        val_frac: fraction of each class held out for validation.
-        seed: seeds the numpy and torch RNGs.
-        device: an already-resolved torch device string.
-        out_path: checkpoint save path. Falsy skips saving.
-        min_lr_factor: fraction of lr the linear anneal decays toward.
-        verbose: print progress and a final summary.
-        aug: "cpu" or "gpu" augmentation path.
-        tf32: True/False to force TF32 on/off on cuda, or None (default)
-            to leave torch's own setting untouched.
-        deterministic: make a cuda run bit-reproducible run-to-run, at a
-            speed cost.
+        labels: Class names, indexed by label id.
+        kind: Model architecture, passed to build_model.
+        epochs: Number of training epochs.
+        batch_size: Training batch size.
+        lr: Initial (maximum) learning rate.
+        val_frac: Fraction of each class held out for validation.
+        seed: Seeds the numpy and torch RNGs.
+        device: An already-resolved torch device string.
+        out_path: Checkpoint save path; falsy skips saving.
+        min_lr_factor: Fraction of lr the linear anneal decays toward.
+        verbose: Print progress and a final summary.
+        aug: "cpu" for numpy augmentation, or "gpu" for on-device
+            augmentation with its own RNG stream; "gpu" falls back to "cpu"
+            on a cpu device.
+        tf32: True or False to force TF32 on or off on cuda, or None to
+            leave torch's setting untouched.
+        deterministic: Make a cuda run bit-reproducible, at a speed cost.
 
     Returns:
-        (best_val_acc, checkpoint_dict).
+        Tuple (best_val_acc, checkpoint_dict).
     """
-    import torch
-    import torch.nn.functional as Fnn
-
     X = np.ascontiguousarray(X, dtype=np.float32)
     Y = np.ascontiguousarray(Y, dtype=np.int64)
-    n_samples = X.shape[0]
-    data_h = dataset_hash(X, Y)
 
     on_cuda = str(device).startswith("cuda")
-    gpu_aug = (aug == "gpu") and on_cuda
+    gpu_aug = aug == "gpu" and on_cuda
     if aug == "gpu" and not on_cuda and verbose:
         print("warning: --aug gpu ignored on a cpu device; using the numpy path")
-
     if on_cuda:
-        _configure_cuda_backend(deterministic, tf32, torch)
+        _configure_cuda_backend(deterministic, tf32)
 
-    train_idx, val_idx = stratified_split(Y, val_frac, seed)
-    rng = np.random.default_rng(seed)
-    _seed_torch(seed, on_cuda, torch)
-
-    model = build_model(kind, num_classes=len(labels)).to(device)
-    opt = torch.optim.Adam(model.parameters(), lr=lr)
-
-    Xv, Yv = _stage_val_set(X, Y, val_idx, device, torch)
-    X_dev = Y_dev = gen = None
-    if gpu_aug:
-        X_dev, Y_dev, gen = _stage_gpu_aug_pool(X, Y, device, seed, torch)
-
-    # Linear anneal, set explicitly at the start of each epoch: factor 1.0
-    # at epoch 0 decaying toward min_lr_factor at the end. Dividing by
-    # `epochs` (not epochs - 1) keeps the last epoch's LR small but
-    # strictly positive -- no wasted zero-LR epoch and never negative.
-    def _lr_at(epoch):
-        factor = 1.0 - (1.0 - min_lr_factor) * (epoch / epochs)
-        return lr * max(factor, min_lr_factor)
-
+    run = _prepare_run(X, Y, labels, kind, lr, val_frac, seed, device, gpu_aug)
     if verbose:
-        _print_train_header(kind, model, n_samples, train_idx, val_idx, labels,
-                            device, gpu_aug, seed, deterministic, on_cuda, torch)
+        _print_train_header(run.model, run.meta)
 
-    # Run provenance, built once, so a number quoted in a write-up stays
-    # traceable to the hardware and precision that produced it.
-    run_env = _build_run_env(device, on_cuda, gpu_aug, seed, torch)
+    lr_schedule = [_annealed_lr(e, epochs, lr, min_lr_factor) for e in range(epochs)]
+    best_acc, best_ckpt, history = _train_loop(run, lr_schedule, batch_size, out_path, verbose)
 
-    best_acc = -1.0
-    best_ckpt = None
-    # Per-epoch trace. Kept because the single "best val_acc" number hides
-    # how it was obtained: it is the maximum of `epochs` noisy measurements
-    # on the same small val set, so the gap between this curve's tail and
-    # its peak is the selection optimism in the headline figure.
-    history = {"epoch": [], "loss": [], "val_acc": [], "lr": []}
-
-    for epoch in range(epochs):
-        cur_lr = _lr_at(epoch)
-        for g in opt.param_groups:
-            g["lr"] = cur_lr
-
-        model.train()
-        loss = _run_train_epoch(model, opt, X, Y, train_idx, batch_size, rng,
-                                device, gpu_aug, X_dev, Y_dev, gen, torch, Fnn)
-
-        val_acc = _accuracy_dev(torch, model, Xv, Yv)
-        _record_epoch(history, epoch, loss, val_acc, cur_lr)
-
-        if val_acc >= best_acc:
-            best_acc = val_acc
-            best_ckpt = _build_checkpoint(kind, model, labels, val_idx, train_idx,
-                                          data_h, n_samples, epoch, val_acc, run_env)
-            if out_path:
-                torch.save(best_ckpt, out_path)
-
-        _maybe_print_progress(epoch, epochs, loss, val_acc, best_acc, cur_lr, verbose)
-
-    # The best checkpoint was written mid-run, so its history was truncated
-    # at whatever epoch happened to be the peak. Attach the full trace and
-    # re-save so the file describes the whole run, not just the part
-    # before the peak.
     if best_ckpt is not None:
         best_ckpt["history"] = history
-        if out_path:
-            torch.save(best_ckpt, out_path)
-
+        _save(best_ckpt, out_path)
     if verbose:
         _print_train_summary(history, best_acc, out_path)
     return best_acc, best_ckpt
@@ -775,6 +810,11 @@ def train_model(X, Y, labels, kind="cnn", epochs=EPOCHS, batch_size=BATCH_SIZE,
 # CLI
 # ----------------------------------------------------------------------------
 def build_parser():
+    """Build the argument parser for the training CLI.
+
+    Returns:
+        Configured argparse.ArgumentParser.
+    """
     p = argparse.ArgumentParser(description="Train the acoustic-keystroke classifier.")
     p.add_argument("--data", default="dataset.npz", help="input dataset .npz (the pool; default: dataset.npz)")
     p.add_argument("--model", default="cnn", choices=["cnn", "coatnet"], help="model kind")
@@ -790,10 +830,7 @@ def build_parser():
     p.add_argument("--aug", default="cpu", choices=["cpu", "gpu"],
                    help="augmentation path: cpu = numpy, comparable to a CPU run at the "
                         "same seed (default); gpu = on-device, faster, different RNG stream")
-    # Tri-state on purpose: the default must not touch torch's own TF32
-    # settings. Forcing it on would silently drop mantissa bits under a
-    # reproduction baseline; forcing it off would misreport the machine's
-    # actual behaviour. Both directions stay available, neither is assumed.
+    # Tri-state, so the default leaves torch's own TF32 setting untouched.
     p.add_argument("--tf32", dest="tf32", action="store_const", const=True, default=None,
                    help="force TF32 on for cuda runs (faster, fewer mantissa bits)")
     p.add_argument("--no-tf32", dest="tf32", action="store_const", const=False,
@@ -806,6 +843,15 @@ def build_parser():
 
 
 def main(argv=None):
+    """Load a dataset, resolve the device, and train a model from command-line arguments.
+
+    Args:
+        argv: Argument list to parse; defaults to sys.argv when None.
+
+    Returns:
+        Process exit code: 0 on success, 2 if the dataset is missing or the
+        device cannot be used.
+    """
     args = build_parser().parse_args(argv)
     if not os.path.isfile(args.data):
         print(f"error: dataset not found: {args.data}", file=sys.stderr)

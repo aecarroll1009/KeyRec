@@ -26,12 +26,11 @@ for _d in (_os.path.join(_ROOT, "training"), _os.path.join(_ROOT, "tools")):
 
 
 # ----------------------------------------------------------------------------
-# Constants (paper defaults, with the ThinkPad hop-length note from the spec)
+# Constants
 # ----------------------------------------------------------------------------
 N_MELS = 64
 N_FFT = 1024
-HOP_LENGTH = 500          # 225 in the paper (MacBook); wider here for the
-                           # ThinkPad's longer keystroke transients
+HOP_LENGTH = 500          # the paper uses 225; the ThinkPad's keystrokes ring longer
 IMG_SIZE = 64             # output image is N_MELS x IMG_SIZE (time frames)
 TOP_DB = 80.0             # power_to_db floor below the max
 FMIN = 0.0
@@ -42,7 +41,7 @@ SPECAUG_FRAC = 0.10       # ~10% of the axis length per mask
 
 
 # ----------------------------------------------------------------------------
-# Backend selection -- decided once at import time
+# Backend selection, decided once at import time
 # ----------------------------------------------------------------------------
 try:
     import librosa
@@ -64,9 +63,7 @@ def backend_name():
 # ----------------------------------------------------------------------------
 # Pure-numpy mel path (must match librosa numerically)
 # ----------------------------------------------------------------------------
-# librosa's default (htk=False) mel scale is Slaney's, linear below 1 kHz and
-# logarithmic above. This differs from the HTK formula. Using HTK here would
-# make the numpy path diverge from librosa.
+# Slaney mel scale: linear below 1 kHz, logarithmic above, as librosa uses with htk=False.
 _F_SP = 200.0 / 3.0
 _MIN_LOG_HZ = 1000.0
 _MIN_LOG_MEL = _MIN_LOG_HZ / _F_SP
@@ -83,10 +80,8 @@ def _hz_to_mel(hz):
         float64 array of mel values, same shape as hz.
     """
     hz = np.asarray(hz, dtype=np.float64)
-    mel = hz / _F_SP
-    log_region = hz >= _MIN_LOG_HZ
-    mel = np.where(log_region, _MIN_LOG_MEL + np.log(np.maximum(hz, 1e-12) / _MIN_LOG_HZ) / _LOGSTEP, mel)
-    return mel
+    log_mel = _MIN_LOG_MEL + np.log(np.maximum(hz, 1e-12) / _MIN_LOG_HZ) / _LOGSTEP
+    return np.where(hz >= _MIN_LOG_HZ, log_mel, hz / _F_SP)
 
 
 def _mel_to_hz(mel):
@@ -99,17 +94,12 @@ def _mel_to_hz(mel):
         float64 array of frequencies in Hz, same shape as mel.
     """
     mel = np.asarray(mel, dtype=np.float64)
-    hz = mel * _F_SP
-    log_region = mel >= _MIN_LOG_MEL
-    hz = np.where(log_region, _MIN_LOG_HZ * np.exp(_LOGSTEP * (mel - _MIN_LOG_MEL)), hz)
-    return hz
+    log_hz = _MIN_LOG_HZ * np.exp(_LOGSTEP * (mel - _MIN_LOG_MEL))
+    return np.where(mel >= _MIN_LOG_MEL, log_hz, mel * _F_SP)
 
 
 def mel_filterbank(sr, n_fft, n_mels, fmin=0.0, fmax=None):
-    """Build a Slaney-normalized triangular mel filterbank, matching librosa's default.
-
-    Each triangle is scaled by 2/(hz_hi - hz_lo). This keeps equal-energy input
-    producing roughly equal-energy output across band widths.
+    """Build a triangular mel filterbank with Slaney area normalization, matching librosa.
 
     Args:
         sr: Sample rate in Hz.
@@ -126,28 +116,19 @@ def mel_filterbank(sr, n_fft, n_mels, fmin=0.0, fmax=None):
 
     n_bins = n_fft // 2 + 1
     fft_freqs = np.linspace(0.0, sr / 2.0, n_bins)
-
-    mel_min, mel_max = _hz_to_mel(fmin), _hz_to_mel(fmax)
-    mel_pts = np.linspace(mel_min, mel_max, n_mels + 2)
-    hz_pts = _mel_to_hz(mel_pts)
+    hz_pts = _mel_to_hz(np.linspace(_hz_to_mel(fmin), _hz_to_mel(fmax), n_mels + 2))
 
     fb = np.zeros((n_mels, n_bins), dtype=np.float64)
     for m in range(n_mels):
         lo, center, hi = hz_pts[m], hz_pts[m + 1], hz_pts[m + 2]
         rising = (fft_freqs - lo) / max(center - lo, 1e-12)
         falling = (hi - fft_freqs) / max(hi - center, 1e-12)
-        tri = np.maximum(0.0, np.minimum(rising, falling))
-
-        enorm = 2.0 / max(hi - lo, 1e-12)  # Slaney normalization
-        fb[m] = tri * enorm
-
+        fb[m] = np.maximum(0.0, np.minimum(rising, falling)) * (2.0 / max(hi - lo, 1e-12))
     return fb.astype(np.float32)
 
 
 def _frame_signal_centered(x, n_fft, hop_length):
-    """Split a signal into overlapping frames using librosa's center=True convention.
-
-    Reflect-pads n_fft // 2 samples on each side before framing.
+    """Reflect-pad a signal by n_fft // 2 on each side and split it into overlapping frames.
 
     Args:
         x: 1-D waveform.
@@ -168,10 +149,7 @@ def _frame_signal_centered(x, n_fft, hop_length):
 
 
 def _periodic_hann(n_fft):
-    """Build a periodic Hann window matching scipy/librosa's default.
-
-    This is the periodic ("fftbins=True") window, not np.hanning's symmetric one.
-    The denominator here is n_fft, not n_fft - 1.
+    """Build a periodic Hann window (denominator n_fft), matching scipy and librosa.
 
     Args:
         n_fft: Window length in samples.
@@ -200,17 +178,14 @@ def melspectrogram_numpy(x, sr, n_fft=N_FFT, hop_length=HOP_LENGTH, n_mels=N_MEL
     if frames.shape[0] == 0:
         return np.zeros((n_mels, 0), dtype=np.float32)
 
-    window = _periodic_hann(n_fft)
-    spec = np.fft.rfft(frames * window, n=n_fft, axis=1)
-    power = (np.abs(spec) ** 2).astype(np.float64)  # (n_frames, n_bins)
-
-    fb = mel_filterbank(sr, n_fft, n_mels).astype(np.float64)  # (n_mels, n_bins)
-    mel = fb @ power.T  # (n_mels, n_frames)
-    return mel.astype(np.float32)
+    spec = np.fft.rfft(frames * _periodic_hann(n_fft), n=n_fft, axis=1)
+    power = (np.abs(spec) ** 2).astype(np.float64)
+    fb = mel_filterbank(sr, n_fft, n_mels).astype(np.float64)
+    return (fb @ power.T).astype(np.float32)
 
 
 def melspectrogram_librosa(x, sr, n_fft=N_FFT, hop_length=HOP_LENGTH, n_mels=N_MELS):
-    """Compute a power mel-spectrogram using librosa.
+    """Compute a power mel-spectrogram with librosa, pinned to reflect padding like the numpy path.
 
     Args:
         x: 1-D waveform.
@@ -222,8 +197,6 @@ def melspectrogram_librosa(x, sr, n_fft=N_FFT, hop_length=HOP_LENGTH, n_mels=N_M
     Returns:
         float32 array of shape (n_mels, n_frames).
     """
-    # pad_mode is pinned to "reflect" explicitly. librosa's own default has
-    # changed across versions, but the numpy fallback above always reflect-pads.
     return librosa.feature.melspectrogram(
         y=x.astype(np.float32), sr=sr, n_fft=n_fft, hop_length=hop_length,
         n_mels=n_mels, fmin=FMIN, power=2.0, center=True, htk=False, norm="slaney",
@@ -242,9 +215,7 @@ def melspectrogram(x, sr, n_fft=N_FFT, hop_length=HOP_LENGTH, n_mels=N_MELS):
         n_mels: Number of mel bands.
 
     Returns:
-        float32 array of shape (n_mels, n_frames), from
-        melspectrogram_librosa if librosa is installed, otherwise from
-        melspectrogram_numpy.
+        float32 array of shape (n_mels, n_frames).
     """
     if _BACKEND == "librosa":
         return melspectrogram_librosa(x, sr, n_fft, hop_length, n_mels)
@@ -252,9 +223,7 @@ def melspectrogram(x, sr, n_fft=N_FFT, hop_length=HOP_LENGTH, n_mels=N_MELS):
 
 
 def power_to_db(mel, top_db=TOP_DB):
-    """Convert a power mel-spectrogram to decibels relative to its own max.
-
-    Equivalent to librosa.power_to_db(mel, ref=np.max, top_db=top_db).
+    """Convert a power spectrogram to dB relative to its own max, like librosa's ref=np.max.
 
     Args:
         mel: Power mel-spectrogram.
@@ -265,21 +234,18 @@ def power_to_db(mel, top_db=TOP_DB):
     """
     mel = np.maximum(mel, 1e-12)
     ref = float(np.max(mel)) if mel.size else 1e-12
-    ref = max(ref, 1e-12)
-    db = 10.0 * np.log10(mel / ref)
-    return np.maximum(db, -top_db)
+    return np.maximum(10.0 * np.log10(mel / ref), -top_db)
 
 
 def resize_time_axis(img, target_frames):
-    """Resample an image's time axis to a fixed number of frames.
+    """Linearly resample an image's time axis to a fixed number of frames.
 
     Args:
         img: 2-D array (n_mels, n_frames).
         target_frames: Desired number of columns after resampling.
 
     Returns:
-        Array of shape (n_mels, target_frames), linearly interpolated along
-        the time axis. An all-zero array if img has zero frames.
+        Array of shape (n_mels, target_frames); all zeros if img has no frames.
     """
     n_mels, n_frames = img.shape
     if n_frames == target_frames:
@@ -301,8 +267,7 @@ def normalize_01(img):
         img: Input array.
 
     Returns:
-        float32 array the same shape as img, scaled to [0, 1]. All zeros if
-        the input's range is smaller than 1e-9 (a near-constant image).
+        float32 array the same shape as img; all zeros if img is nearly constant.
     """
     lo, hi = float(img.min()), float(img.max())
     if hi - lo < 1e-9:
@@ -311,9 +276,7 @@ def normalize_01(img):
 
 
 def clip_to_logmel_image(x, sr):
-    """Convert a waveform to a normalized log-mel spectrogram image.
-
-    Runs the full per-clip pipeline: mel-spectrogram, dB, resize, and rescale.
+    """Convert a waveform to a normalized 64x64 log-mel spectrogram image.
 
     Args:
         x: 1-D waveform.
@@ -322,75 +285,91 @@ def clip_to_logmel_image(x, sr):
     Returns:
         float32 array of shape (N_MELS, IMG_SIZE) in [0, 1].
     """
-    mel = melspectrogram(x, sr)
-    db = power_to_db(mel)
-    img = resize_time_axis(db, IMG_SIZE)
-    return normalize_01(img)
+    db = power_to_db(melspectrogram(x, sr))
+    return normalize_01(resize_time_axis(db, IMG_SIZE))
 
 
 # ----------------------------------------------------------------------------
 # Augmentation
 # ----------------------------------------------------------------------------
 def time_shift(x, max_frac=TIME_SHIFT_FRAC, rng=None):
-    """Shift a waveform in time by a random amount, zero-filling the gap.
-
-    The shift never wraps around. A circular roll would smear the keystroke's
-    transient onto the opposite end.
+    """Shift an array along its last axis by a random amount, zero-filling instead of wrapping.
 
     Args:
-        x: 1-D waveform.
-        max_frac: Maximum shift magnitude, as a fraction of len(x).
-        rng: numpy Generator to draw the shift from; a fresh default_rng()
-            is used if None.
+        x: Waveform (1-D) or spectrogram image (2-D); the last axis is time.
+        max_frac: Maximum shift magnitude, as a fraction of the last axis length.
+        rng: numpy Generator to draw the shift from; a fresh default_rng() if None.
 
     Returns:
-        Shifted waveform, same shape and dtype as x.
+        Shifted copy of x, same shape and dtype.
     """
     rng = rng or np.random.default_rng()
-    n = len(x)
+    n = x.shape[-1]
     max_shift = int(round(max_frac * n))
     if max_shift == 0:
         return x.copy()
     shift = int(rng.integers(-max_shift, max_shift + 1))
 
     out = np.zeros_like(x)
-    if shift > 0:
-        out[shift:] = x[: n - shift]
-    elif shift < 0:
-        out[: n + shift] = x[-shift:]
+    if shift >= 0:
+        out[..., shift:] = x[..., :n - shift]
     else:
-        out[:] = x
+        out[..., :n + shift] = x[..., -shift:]
     return out
 
 
+def mask_width(frac, length):
+    """Return the SpecAugment mask width for one axis, at least one bin.
+
+    Args:
+        frac: Mask width as a fraction of the axis length.
+        length: Axis length in bins.
+
+    Returns:
+        Mask width in bins.
+    """
+    return max(1, int(round(frac * length)))
+
+
+def _mask_starts(length, width, n_masks, rng):
+    """Draw random start positions for masks of a given width along one axis.
+
+    Args:
+        length: Axis length in bins.
+        width: Mask width in bins.
+        n_masks: Number of masks.
+        rng: numpy Generator to draw positions from.
+
+    Returns:
+        List of n_masks start indices.
+    """
+    return [int(rng.integers(0, max(1, length - width + 1))) for _ in range(n_masks)]
+
+
 def spec_augment(img, n_masks=SPECAUG_MASKS_PER_AXIS, frac=SPECAUG_FRAC, rng=None):
-    """Apply SpecAugment-style frequency and time masking to a spectrogram image.
+    """Apply SpecAugment frequency and time masks, filling each masked band with the image mean.
 
     Args:
         img: 2-D array (n_mels, n_frames).
         n_masks: Number of masks applied along each axis.
         frac: Width of each mask, as a fraction of that axis's length.
-        rng: numpy Generator to draw mask positions from; a fresh
-            default_rng() is used if None.
+        rng: numpy Generator to draw mask positions from; a fresh default_rng() if None.
 
     Returns:
-        A copy of img with the masked regions set to img's own mean value.
+        A masked copy of img.
     """
     rng = rng or np.random.default_rng()
     out = img.copy()
     n_mels, n_frames = out.shape
     mean_val = float(out.mean())
 
-    freq_w = max(1, int(round(frac * n_mels)))
-    for _ in range(n_masks):
-        f0 = int(rng.integers(0, max(1, n_mels - freq_w + 1)))
+    freq_w = mask_width(frac, n_mels)
+    for f0 in _mask_starts(n_mels, freq_w, n_masks, rng):
         out[f0:f0 + freq_w, :] = mean_val
 
-    time_w = max(1, int(round(frac * n_frames)))
-    for _ in range(n_masks):
-        t0 = int(rng.integers(0, max(1, n_frames - time_w + 1)))
+    time_w = mask_width(frac, n_frames)
+    for t0 in _mask_starts(n_frames, time_w, n_masks, rng):
         out[:, t0:t0 + time_w] = mean_val
-
     return out
 
 
@@ -398,9 +377,7 @@ def spec_augment(img, n_masks=SPECAUG_MASKS_PER_AXIS, frac=SPECAUG_FRAC, rng=Non
 # Dataset building
 # ----------------------------------------------------------------------------
 def _read_clip_wav(path):
-    """Read a clip WAV file.
-
-    Delegates to isolate_keystrokes.read_wav, which also handles float-format WAVs.
+    """Read a clip WAV file with isolate_keystrokes.read_wav, which also handles float WAVs.
 
     Args:
         path: Path to the WAV file.
@@ -413,59 +390,45 @@ def _read_clip_wav(path):
 
 
 def _group_clip_paths_by_label(clips_dir):
-    """Discover clip WAV files under clips_dir and group them by label.
+    """Find every <label>_NN.wav under clips_dir, at any depth, and group the paths by label.
 
     Args:
-        clips_dir: Root directory to scan, recursively, for *.wav files.
+        clips_dir: Root directory to scan.
 
     Returns:
-        Dict mapping label name to a sorted list of file paths for clips
-        whose file name is `<label>_NN.wav`.
+        Dict mapping label name to a sorted list of clip paths.
     """
-    paths = sorted(glob.glob(os.path.join(clips_dir, "**", "*.wav"), recursive=True))
-
     groups = {}
-    for p in paths:
-        base = os.path.splitext(os.path.basename(p))[0]
-        label = base.rsplit("_", 1)[0] if "_" in base else base
+    for p in sorted(glob.glob(os.path.join(clips_dir, "**", "*.wav"), recursive=True)):
+        label = os.path.splitext(os.path.basename(p))[0].rsplit("_", 1)[0]
         groups.setdefault(label, []).append(p)
     return groups
 
 
-def _featurize_clip_group(paths, common_sr):
-    """Load and featurize every clip in one label's group.
+def _check_sample_rate(path, sr, common_sr):
+    """Check a clip's sample rate against the pool's, since mixed rates would skew the mel axis.
 
     Args:
-        paths: File paths for one label's clips.
-        common_sr: Sample rate established so far by the caller, or None if
-            no clip has been read yet.
+        path: Clip path, for the error message.
+        sr: The clip's sample rate in Hz.
+        common_sr: The pool's sample rate so far, or None before the first clip.
 
     Returns:
-        Tuple (images, common_sr): a list of 64x64 log-mel images, and the
-        (possibly newly established) common sample rate.
+        The pool's sample rate.
 
     Raises:
-        ValueError: If a clip's sample rate differs from common_sr.
+        ValueError: If sr differs from common_sr.
     """
-    images = []
-    for p in paths:
-        x, sr = _read_clip_wav(p)
-        if common_sr is None:
-            common_sr = sr
-        elif sr != common_sr:
-            raise ValueError(
-                f"sample rate mismatch: {p} is {sr} Hz, expected {common_sr} Hz "
-                "(mixing sample rates would poison the mel frequency axis)"
-            )
-        images.append(clip_to_logmel_image(x, sr))
-    return images, common_sr
+    if common_sr is not None and sr != common_sr:
+        raise ValueError(
+            f"sample rate mismatch: {path} is {sr} Hz, expected {common_sr} Hz "
+            "(mixing sample rates would poison the mel frequency axis)"
+        )
+    return sr
 
 
 def build_dataset(clips_dir):
-    """Scan clips_dir for <label>_NN.wav files, at any depth, and featurize them.
-
-    The scan is recursive. A new recording session's clips join the existing
-    pool instead of replacing it.
+    """Featurize every <label>_NN.wav under clips_dir, scanning recursively so sessions accumulate.
 
     Args:
         clips_dir: Root directory to scan for clip WAV files.
@@ -473,28 +436,26 @@ def build_dataset(clips_dir):
     Returns:
         Tuple (X, Y, labels): X is float32 (N, 64, 64) in [0, 1], Y is
         int64 (N,) indices into labels, and labels is the sorted list of
-        label names present. Label groups with zero clips are skipped.
+        label names found.
 
     Raises:
-        ValueError: If clips_dir has no clips at all, or if clips have
-            inconsistent sample rates (mixing sample rates would poison the
-            mel frequency axis).
+        ValueError: If clips_dir has no clips, or the clips have mixed sample rates.
     """
     groups = _group_clip_paths_by_label(clips_dir)
-    labels = sorted(l for l, files in groups.items() if files)
+    labels = sorted(groups)
     if not labels:
         raise ValueError(f"no clips found in {clips_dir}")
 
     images, targets = [], []
     common_sr = None
     for label_idx, label in enumerate(labels):
-        group_images, common_sr = _featurize_clip_group(groups[label], common_sr)
-        images.extend(group_images)
-        targets.extend([label_idx] * len(group_images))
+        for path in groups[label]:
+            x, sr = _read_clip_wav(path)
+            common_sr = _check_sample_rate(path, sr, common_sr)
+            images.append(clip_to_logmel_image(x, sr))
+            targets.append(label_idx)
 
-    X = np.stack(images).astype(np.float32)
-    Y = np.array(targets, dtype=np.int64)
-    return X, Y, labels
+    return np.stack(images).astype(np.float32), np.array(targets, dtype=np.int64), labels
 
 
 def save_dataset(out_path, X, Y, labels):
@@ -517,7 +478,7 @@ def load_dataset(path):
 
     Returns:
         Tuple (X, Y, labels): X is float32 (N, 64, 64), Y is int64 (N,),
-        and labels is a list of str class names.
+        and labels is a list of class names.
     """
     data = np.load(path, allow_pickle=False)
     return data["X"], data["Y"], [str(l) for l in data["labels"]]
@@ -527,7 +488,7 @@ def load_dataset(path):
 # CLI
 # ----------------------------------------------------------------------------
 def build_parser():
-    """Build the command-line argument parser for the dataset-building CLI.
+    """Build the argument parser for the dataset-building CLI.
 
     Returns:
         Configured argparse.ArgumentParser.
@@ -540,13 +501,13 @@ def build_parser():
 
 
 def main(argv=None):
-    """Run the dataset-building CLI.
+    """Build a dataset from a clips directory and print the per-label counts.
 
     Args:
         argv: Argument list to parse; defaults to sys.argv when None.
 
     Returns:
-        Process exit code: 0 on success, 2 if clips_dir doesn't exist.
+        Process exit code: 0 on success, 2 if the clips directory does not exist.
     """
     args = build_parser().parse_args(argv)
     print(f"mel backend: {_BACKEND}")

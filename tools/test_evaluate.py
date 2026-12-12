@@ -109,6 +109,27 @@ def test_adjacency_scores_near_keys():
           f"baseline={a['baseline']:.3f} OK")
 
 
+def _assert_evaluate_refuses(data_path, ckpt_path, X, Y, labels, what):
+    """Save a dataset and assert evaluate() refuses it with a hash error.
+
+    Args:
+        data_path: Where to save the dataset .npz.
+        ckpt_path: Checkpoint trained on a different dataset.
+        X: Images to save.
+        Y: Labels to save.
+        labels: Class names to save.
+        what: Description of the change, for the messages.
+    """
+    np.savez(data_path, X=X, Y=Y, labels=np.array(labels))
+    try:
+        E.evaluate(data_path, ckpt_path, cm_path=None, verbose=False)
+    except RuntimeError as e:
+        assert "hash" in str(e).lower()
+        print(f"guard: {what} dataset -> evaluate() refused (hash mismatch) OK")
+    else:
+        raise AssertionError(f"evaluate() did not refuse a {what} dataset -- fake-accuracy guard broken")
+
+
 def test_roundtrip_reproduces_stored_val_acc_and_guard():
     """Verifies a train-then-evaluate round trip reproduces the stored accuracy.
 
@@ -116,7 +137,6 @@ def test_roundtrip_reproduces_stored_val_acc_and_guard():
     matches the checkpoint's training data, whether from mutated content or
     reordered rows.
     """
-    import torch
     X, Y, labels = make_separable_dataset(3)
     with tempfile.TemporaryDirectory() as tmp:
         data_path = os.path.join(tmp, "dataset.npz")
@@ -141,33 +161,16 @@ def test_roundtrip_reproduces_stored_val_acc_and_guard():
         print(f"round-trip: eval reproduced stored val_acc={res['accuracy']:.3f} "
               f"on the same split OK")
 
-        # Guard, case 1: mutate a pixel; evaluate must refuse.
+        # One changed pixel changes the hash.
         Xbad = X.copy()
-        Xbad[0, 0, 0] += 0.5           # one pixel changes the dataset hash
-        np.savez(data_path, X=Xbad, Y=Y, labels=np.array(labels))
-        try:
-            E.evaluate(data_path, ckpt_path, cm_path=None, verbose=False)
-        except RuntimeError as e:
-            assert "hash" in str(e).lower()
-            print("guard: mutated dataset -> evaluate() refused (hash mismatch) OK")
-        else:
-            raise AssertionError("evaluate() did not refuse a mutated dataset -- fake-accuracy guard broken")
+        Xbad[0, 0, 0] += 0.5
+        _assert_evaluate_refuses(data_path, ckpt_path, Xbad, Y, labels, "mutated")
 
-        # Guard, case 2: same content, rows reordered; evaluate must refuse.
-        # A rebuilt pool with identical images but a different row order
-        # silently invalidates the stored val_index even though every image
-        # and label is still present, so the bytes -- and hence the hash --
-        # differ and evaluate must refuse.
+        # Same images and labels in a different row order would misindex the
+        # stored val_index, so the hash must differ here too.
         perm = np.random.default_rng(7).permutation(len(Y))
         assert not np.array_equal(perm, np.arange(len(Y))), "permutation was identity"
-        np.savez(data_path, X=X[perm], Y=Y[perm], labels=np.array(labels))
-        try:
-            E.evaluate(data_path, ckpt_path, cm_path=None, verbose=False)
-        except RuntimeError as e:
-            assert "hash" in str(e).lower()
-            print("guard: reordered-but-same-content dataset -> evaluate() refused OK")
-        else:
-            raise AssertionError("evaluate() did not refuse a reordered dataset -- val_index would misindex")
+        _assert_evaluate_refuses(data_path, ckpt_path, X[perm], Y[perm], labels, "reordered")
 
 
 def test_refused_banner_means_only_the_hash_guard():
@@ -196,6 +199,7 @@ def test_refused_banner_means_only_the_hash_guard():
 
 
 def main():
+    """Run every evaluate test."""
     test_metrics_match_hand_computed()
     test_macro_f1_ignores_absent_classes()
     test_confusion_png_is_valid()

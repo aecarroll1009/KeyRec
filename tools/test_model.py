@@ -158,6 +158,7 @@ def test_unknown_kind_rejected():
 
 
 def main():
+    """Run every model test, the lazy-import check first."""
     test_lazy_torch_import()
     test_cnn_shapes_and_finite()
     test_cnn_backward()

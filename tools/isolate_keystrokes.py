@@ -74,6 +74,7 @@ import struct
 import sys
 import wave
 from collections import namedtuple
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -94,11 +95,83 @@ LOW_COVERAGE = 0.75         # auto mode flags clips capturing less than this
                             # fraction of their press's energy
 
 
+def _ms_to_samples(ms, sr):
+    """Convert a duration in milliseconds to a whole number of samples, at least one.
+
+    Args:
+        ms: Duration in milliseconds.
+        sr: Sample rate, Hz.
+
+    Returns:
+        Number of samples.
+    """
+    return max(1, int(round(ms / 1000.0 * sr)))
+
+
+def _ms_to_frames(ms, sr, hop):
+    """Convert a duration in milliseconds to a whole number of envelope frames, at least one.
+
+    Args:
+        ms: Duration in milliseconds.
+        sr: Sample rate, Hz.
+        hop: Envelope hop size, samples.
+
+    Returns:
+        Number of envelope frames.
+    """
+    return max(1, int(round(ms / 1000.0 * sr / hop)))
+
+
 # ----------------------------------------------------------------------------
-# WAV reading -- custom RIFF parser (stdlib `wave` cannot read float WAV)
+# WAV reading: a RIFF parser, since stdlib `wave` cannot read float WAV
 # ----------------------------------------------------------------------------
+# (audio_format, bits) -> (numpy dtype, offset, full scale). Format 1 is integer PCM, 3 is IEEE float.
+_SAMPLE_FORMATS = {
+    (1, 8): ("u1", 128.0, 128.0),       # 8-bit PCM is unsigned, centred at 128
+    (1, 16): ("<i2", 0.0, 2.0 ** 15),
+    (1, 24): ("int24", 0.0, 2.0 ** 23),
+    (1, 32): ("<i4", 0.0, 2.0 ** 31),
+    (3, 32): ("<f4", 0.0, 1.0),
+    (3, 64): ("<f8", 0.0, 1.0),
+}
+
+
+def _iter_riff_chunks(buf):
+    """Yield each chunk in a RIFF/WAVE buffer, clamping a declared size that runs past the end.
+
+    Args:
+        buf: Raw bytes of the WAV file.
+
+    Yields:
+        Tuples (chunk_id, payload) of bytes.
+    """
+    pos, n = 12, len(buf)
+    while pos + 8 <= n:
+        chunk_id = buf[pos:pos + 4]
+        (chunk_size,) = struct.unpack_from("<I", buf, pos + 4)
+        chunk_size = min(chunk_size, n - (pos + 8))
+        yield chunk_id, buf[pos + 8: pos + 8 + chunk_size]
+        pos += 8 + chunk_size + (chunk_size & 1)  # chunks are word-aligned
+
+
+def _parse_fmt_chunk(payload):
+    """Read the format code, channel count, sample rate, and bit depth from a fmt chunk.
+
+    Args:
+        payload: The fmt chunk's payload bytes.
+
+    Returns:
+        Tuple (audio_format, num_channels, sample_rate, bits), with
+        WAVE_FORMAT_EXTENSIBLE resolved to its underlying format code.
+    """
+    audio_format, num_channels, sample_rate, _, _, bits = struct.unpack_from("<HHIIHH", payload, 0)
+    if audio_format == 0xFFFE and len(payload) >= 26:
+        (audio_format,) = struct.unpack_from("<H", payload, 24)  # first two bytes of the SubFormat GUID
+    return audio_format, num_channels, sample_rate, bits
+
+
 def _parse_riff_chunks(buf, path):
-    """Walk a RIFF/WAVE chunk list and pull out the format and data chunks.
+    """Find the format fields and the sample data in a RIFF/WAVE buffer.
 
     Args:
         buf: Raw bytes of the WAV file.
@@ -110,71 +183,54 @@ def _parse_riff_chunks(buf, path):
     Raises:
         ValueError: If the file has no fmt chunk or no data chunk.
     """
-    audio_format = num_channels = sample_rate = bits = None
-    data_bytes = None
-
-    pos = 12
-    n = len(buf)
-    while pos + 8 <= n:
-        chunk_id = buf[pos:pos + 4]
-        (chunk_size,) = struct.unpack_from("<I", buf, pos + 4)
-        # Some encoders write a placeholder or bogus data-chunk size (e.g.
-        # 0xFFFFFFFF); clamp to the bytes actually present in the buffer.
-        chunk_size = min(chunk_size, n - (pos + 8))
-        payload = buf[pos + 8: pos + 8 + chunk_size]
-
+    fmt = data_bytes = None
+    for chunk_id, payload in _iter_riff_chunks(buf):
         if chunk_id == b"fmt ":
-            (audio_format, num_channels, sample_rate,
-             _byte_rate, _block_align, bits) = struct.unpack_from("<HHIIHH", payload, 0)
-            # WAVE_FORMAT_EXTENSIBLE: the real format code is the first two
-            # bytes of the SubFormat GUID, at offset 24 in the fmt payload.
-            if audio_format == 0xFFFE and len(payload) >= 26:
-                (audio_format,) = struct.unpack_from("<H", payload, 24)
+            fmt = _parse_fmt_chunk(payload)
         elif chunk_id == b"data":
             data_bytes = payload
 
-        pos += 8 + chunk_size + (chunk_size & 1)  # chunks are word-aligned
-
-    if audio_format is None:
+    if fmt is None:
         raise ValueError(f"{path}: no fmt chunk")
     if data_bytes is None:
         raise ValueError(f"{path}: no data chunk")
+    return (*fmt, data_bytes)
 
-    return audio_format, num_channels, sample_rate, bits, data_bytes
 
-
-def read_wav(path):
-    """Load a WAV file as mono float32 samples.
-
-    Handles PCM 8/16/24/32-bit and IEEE float 32/64-bit, mono or
-    multi-channel (channels are averaged to mono), including
-    WAVE_FORMAT_EXTENSIBLE.
+def _int24_samples(data_bytes):
+    """Unpack little-endian signed 24-bit integers, dropping a trailing partial sample.
 
     Args:
-        path: Path to the WAV file.
+        data_bytes: Raw 24-bit sample bytes.
 
     Returns:
-        Tuple (samples, sample_rate): float32 samples in [-1, 1], and the
-        sample rate in Hz.
+        int32 array of sign-extended samples.
     """
-    with open(path, "rb") as f:
-        buf = f.read()
+    raw = np.frombuffer(data_bytes, dtype=np.uint8)
+    raw = raw[: (len(raw) // 3) * 3].reshape(-1, 3).astype(np.int32)
+    val = raw[:, 0] | (raw[:, 1] << 8) | (raw[:, 2] << 16)
+    return np.where(val & 0x800000, val - 0x1000000, val)
 
-    if buf[0:4] != b"RIFF" or buf[8:12] != b"WAVE":
-        raise ValueError(f"{path}: not a RIFF/WAVE file")
 
-    audio_format, num_channels, sample_rate, bits, data_bytes = _parse_riff_chunks(buf, path)
-    samples = _decode_samples(data_bytes, audio_format, bits, path)
+def _unsupported_format(audio_format, bits, path):
+    """Build the error for a format code or bit depth that _decode_samples cannot read.
 
-    if num_channels > 1:
-        usable = (len(samples) // num_channels) * num_channels
-        samples = samples[:usable].reshape(-1, num_channels).mean(axis=1)
+    Args:
+        audio_format: WAV format code.
+        bits: Bits per sample.
+        path: Source path, for the message.
 
-    return samples.astype(np.float32, copy=False), int(sample_rate)
+    Returns:
+        A ValueError naming the unsupported format or bit depth.
+    """
+    kind = {1: "PCM", 3: "float"}.get(audio_format)
+    if kind is None:
+        return ValueError(f"{path}: unsupported WAV audio_format {audio_format}")
+    return ValueError(f"{path}: unsupported {kind} bit depth {bits}")
 
 
 def _decode_samples(data_bytes, audio_format, bits, path):
-    """Decode raw PCM/float bytes to float32 samples in [-1, 1].
+    """Decode raw PCM or float sample bytes to float32 samples in [-1, 1].
 
     Args:
         data_bytes: Raw bytes from the WAV data chunk.
@@ -186,34 +242,43 @@ def _decode_samples(data_bytes, audio_format, bits, path):
         1-D float32 array of decoded samples.
 
     Raises:
-        ValueError: If the format/bit-depth combination is unsupported.
+        ValueError: If the format and bit-depth combination is unsupported.
     """
-    if audio_format == 1:  # PCM (integer)
-        if bits == 8:  # 8-bit PCM is unsigned, centred at 128
-            x = np.frombuffer(data_bytes, dtype=np.uint8).astype(np.float32)
-            return (x - 128.0) / 128.0
-        if bits == 16:
-            x = np.frombuffer(data_bytes, dtype="<i2").astype(np.float32)
-            return x / 32768.0
-        if bits == 24:
-            raw = np.frombuffer(data_bytes, dtype=np.uint8)
-            raw = raw[: (len(raw) // 3) * 3].reshape(-1, 3).astype(np.int32)
-            val = raw[:, 0] | (raw[:, 1] << 8) | (raw[:, 2] << 16)
-            val = np.where(val & 0x800000, val - 0x1000000, val)  # sign-extend
-            return val.astype(np.float32) / float(2 ** 23)
-        if bits == 32:
-            x = np.frombuffer(data_bytes, dtype="<i4").astype(np.float64)
-            return (x / float(2 ** 31)).astype(np.float32)
-        raise ValueError(f"{path}: unsupported PCM bit depth {bits}")
+    spec = _SAMPLE_FORMATS.get((audio_format, bits))
+    if spec is None:
+        raise _unsupported_format(audio_format, bits, path)
+    dtype, offset, scale = spec
+    x = _int24_samples(data_bytes) if dtype == "int24" else np.frombuffer(data_bytes, dtype=dtype)
+    return ((x.astype(np.float64) - offset) / scale).astype(np.float32)
 
-    if audio_format == 3:  # IEEE float
-        if bits == 32:
-            return np.frombuffer(data_bytes, dtype="<f4").astype(np.float32)
-        if bits == 64:
-            return np.frombuffer(data_bytes, dtype="<f8").astype(np.float32)
-        raise ValueError(f"{path}: unsupported float bit depth {bits}")
 
-    raise ValueError(f"{path}: unsupported WAV audio_format {audio_format}")
+def read_wav(path):
+    """Load a WAV file as mono float32 samples, averaging channels if there are several.
+
+    Handles PCM 8/16/24/32-bit and IEEE float 32/64-bit, including
+    WAVE_FORMAT_EXTENSIBLE.
+
+    Args:
+        path: Path to the WAV file.
+
+    Returns:
+        Tuple (samples, sample_rate): float32 samples in [-1, 1], and the
+        sample rate in Hz.
+
+    Raises:
+        ValueError: If the file is not RIFF/WAVE or its format is unsupported.
+    """
+    with open(path, "rb") as f:
+        buf = f.read()
+    if buf[0:4] != b"RIFF" or buf[8:12] != b"WAVE":
+        raise ValueError(f"{path}: not a RIFF/WAVE file")
+
+    audio_format, num_channels, sample_rate, bits, data_bytes = _parse_riff_chunks(buf, path)
+    samples = _decode_samples(data_bytes, audio_format, bits, path)
+    if num_channels > 1:
+        usable = (len(samples) // num_channels) * num_channels
+        samples = samples[:usable].reshape(-1, num_channels).mean(axis=1)
+    return samples.astype(np.float32, copy=False), int(sample_rate)
 
 
 def write_wav(path, x, sample_rate):
@@ -224,8 +289,7 @@ def write_wav(path, x, sample_rate):
         x: Mono samples in [-1, 1].
         sample_rate: Sample rate, Hz.
     """
-    x16 = np.clip(x, -1.0, 1.0)
-    x16 = np.round(x16 * 32767.0).astype("<i2")
+    x16 = np.round(np.clip(x, -1.0, 1.0) * 32767.0).astype("<i2")
     with wave.open(path, "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
@@ -245,30 +309,60 @@ def rms_envelope(x, frame, hop):
         hop: Analysis hop length, samples.
 
     Returns:
-        Tuple (env, hop): the envelope array and the hop size passed in.
+        float32 envelope, one value per hop; empty if x is shorter than one frame.
     """
     if len(x) < frame:
-        return np.zeros(0, dtype=np.float32), hop
+        return np.zeros(0, dtype=np.float32)
     n_frames = 1 + (len(x) - frame) // hop
     idx = np.arange(frame)[None, :] + hop * np.arange(n_frames)[:, None]
-    frames = x[idx]
-    env = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
-    return env.astype(np.float32), hop
+    env = np.sqrt(np.mean(x[idx].astype(np.float64) ** 2, axis=1))
+    return env.astype(np.float32)
+
+
+def _envelope(x, sr):
+    """Compute the RMS envelope at the module's FRAME_MS window and HOP_MS hop.
+
+    Args:
+        x: Mono audio samples.
+        sr: Sample rate, Hz.
+
+    Returns:
+        Tuple (env, hop): the envelope and its hop size in samples.
+    """
+    hop = _ms_to_samples(HOP_MS, sr)
+    return rms_envelope(x, _ms_to_samples(FRAME_MS, sr), hop), hop
+
+
+def _robust_threshold(env, k):
+    """Return the detection threshold median + k * MAD, using the std when the MAD is zero.
+
+    Args:
+        env: RMS energy envelope.
+        k: Threshold multiplier.
+
+    Returns:
+        The threshold.
+    """
+    med = float(np.median(env))
+    mad = float(np.median(np.abs(env - med)))
+    if mad <= 1e-12:
+        mad = float(np.std(env)) or 1e-9
+    return med + k * mad
 
 
 def detect_onsets(env, hop, sample_rate, k, min_gap_ms):
-    """Detect keystroke onsets from an energy envelope.
+    """Find rising edges above a robust threshold, skipping min_gap_ms after each so the decay is not re-detected.
 
-    Threshold uses robust statistics: median + k*MAD. The prominence floor
-    is a high percentile of the envelope, not its max, so one loud transient
-    cannot raise the bar above the genuine keystrokes.
+    A crossing counts only if the envelope peak within the following gap
+    reaches MIN_PROM_FRAC of the PEAK_PERCENTILE level, so one loud
+    transient cannot raise the bar above the genuine keystrokes.
 
     Args:
         env: RMS energy envelope.
         hop: Envelope hop size, samples.
         sample_rate: Sample rate, Hz.
         k: Threshold multiplier: threshold = median + k*MAD.
-        min_gap_ms: Minimum gap between onsets, ms (debounce).
+        min_gap_ms: Minimum gap between onsets, ms.
 
     Returns:
         Tuple (onsets, threshold): onset sample positions and the threshold used.
@@ -276,37 +370,23 @@ def detect_onsets(env, hop, sample_rate, k, min_gap_ms):
     if len(env) == 0:
         return [], 0.0
 
-    med = float(np.median(env))
-    mad = float(np.median(np.abs(env - med)))
-    if mad <= 1e-12:                     # near-silent / degenerate: fall back to std
-        mad = float(np.std(env)) or 1e-9
-    threshold = med + k * mad
-
-    ref_peak = float(np.percentile(env, PEAK_PERCENTILE))   # robust "strong keystroke" level
-    min_peak = MIN_PROM_FRAC * ref_peak
-
-    min_gap_frames = max(1, int(round((min_gap_ms / 1000.0) * sample_rate / hop)))
+    threshold = _robust_threshold(env, k)
+    min_peak = MIN_PROM_FRAC * float(np.percentile(env, PEAK_PERCENTILE))
+    gap = _ms_to_frames(min_gap_ms, sample_rate, hop)
 
     onsets = []
     i = 0
-    n = len(env)
-    while i < n:
-        if env[i] > threshold:
-            region_peak = float(env[i:i + min_gap_frames].max())
-            if region_peak >= min_peak:
-                onsets.append(i * hop)          # onset position in samples
-                i += min_gap_frames             # debounce: skip past the decay tail
-                continue
-        i += 1
-
+    while i < len(env):
+        if env[i] > threshold and float(env[i:i + gap].max()) >= min_peak:
+            onsets.append(i * hop)
+            i += gap
+        else:
+            i += 1
     return onsets, threshold
 
 
 def extract_clip(x, onset_sample):
-    """Extract a fixed-length clip around a detected onset.
-
-    The clip starts PREROLL samples before the onset and is zero-padded at
-    the tail if it would run past the end of `x`.
+    """Cut a CLIP_LEN clip starting PREROLL samples before an onset, zero-padding past the end of x.
 
     Args:
         x: Full audio signal the onset was detected in.
@@ -315,8 +395,7 @@ def extract_clip(x, onset_sample):
     Returns:
         A CLIP_LEN-sample clip.
     """
-    start = onset_sample - PREROLL
-    start = max(0, min(start, max(0, len(x) - CLIP_LEN)))
+    start = max(0, min(onset_sample - PREROLL, max(0, len(x) - CLIP_LEN)))
     clip = x[start:start + CLIP_LEN]
     if len(clip) < CLIP_LEN:
         clip = np.concatenate([clip, np.zeros(CLIP_LEN - len(clip), dtype=x.dtype)])
@@ -324,80 +403,72 @@ def extract_clip(x, onset_sample):
 
 
 # ----------------------------------------------------------------------------
-# Analysis / writing -- kept separate
+# Analysis and writing
 # ----------------------------------------------------------------------------
-# Detection is pure and writes nothing, so auto mode can sweep the whole
-# parameter grid for a file without leaving a single clip on disk. Clips are
-# written once, after the settings for that file are settled.
+# Analysis writes nothing, so auto mode can sweep the parameter grid for a file
+# and write clips once, after that file's settings are chosen.
+@dataclass(slots=True)
 class Analysis:
-    """Everything one detection pass produced, with nothing written to disk."""
+    """The result of one detection pass over a recording.
 
-    __slots__ = ("x", "sr", "env", "hop", "onsets", "threshold", "k", "min_gap_ms")
+    Attributes:
+        x: Mono audio samples.
+        sr: Sample rate, Hz.
+        env: RMS energy envelope.
+        hop: Envelope hop size, samples.
+        onsets: Detected onset sample positions.
+        threshold: Detection threshold used.
+        k: Threshold multiplier used.
+        min_gap_ms: Debounce gap used, ms.
+    """
 
-    def __init__(self, x, sr, env, hop, onsets, threshold, k, min_gap_ms):
-        self.x, self.sr = x, sr
-        self.env, self.hop = env, hop
-        self.onsets, self.threshold = onsets, threshold
-        self.k, self.min_gap_ms = k, min_gap_ms
+    x: np.ndarray
+    sr: int
+    env: np.ndarray
+    hop: int
+    onsets: list
+    threshold: float
+    k: float
+    min_gap_ms: float
 
     @property
     def n(self):
+        """Number of detected onsets."""
         return len(self.onsets)
 
-    @property
-    def duration_s(self):
-        return len(self.x) / float(self.sr)
-
-    def gaps_ms(self):
-        """Compute inter-onset intervals.
-
-        Returns:
-            Gaps between consecutive onsets, in ms. Useful for spotting a
-            double-strike (a gap far below the rest) or a missed press (one
-            roughly doubled).
-        """
-        if len(self.onsets) < 2:
-            return np.zeros(0)
-        return np.diff(np.asarray(self.onsets, dtype=np.float64)) / self.sr * 1000.0
-
     def coverage(self, look_ms=800.0):
-        """Compute the fraction of each press's energy its clip captures.
+        """Compute the fraction of each press's noise-subtracted energy that its clip captures.
 
-        Low coverage has two causes. A press can ring longer than the fixed
-        clip window. Or the onset fired early on room noise, pushing the
-        real strike toward the end of the clip or past it -- a misaligned
-        detection that silently poisons a class if left in the training set.
-
-        Energy is noise-subtracted, using the 20th percentile of the
-        envelope as the room floor.
+        A low value means the press rings past the clip, or the onset fired
+        early on room noise and the strike sits at the clip's end. The 20th
+        percentile of the envelope is taken as the room floor.
 
         Args:
-            look_ms: How far past the clip window to look when computing
-                each press's total energy, ms.
+            look_ms: How far past the clip start to sum each press's total
+                energy, ms, if longer than the clip.
 
         Returns:
             Coverage fraction per onset, in [0, 1].
         """
-        n = len(self.onsets)
-        if n == 0 or len(self.env) == 0:
+        if self.n == 0 or len(self.env) == 0:
             return np.zeros(0)
 
         floor = float(np.percentile(self.env, 20.0))
         power = np.maximum(self.env.astype(np.float64) - floor, 0.0) ** 2
-        look = max(1, int(round(look_ms / 1000.0 * self.sr / self.hop)))
+        look = _ms_to_frames(look_ms, self.sr, self.hop)
+        clip_frames = max(1, CLIP_LEN // self.hop)
 
-        out = np.empty(n, dtype=np.float64)
+        out = np.empty(self.n, dtype=np.float64)
         for i, onset in enumerate(self.onsets):
-            start = max(0, (onset - PREROLL) // self.hop)          # what the clip covers
-            stop = start + max(1, CLIP_LEN // self.hop)
-            ref_stop = max(stop, start + look)                     # clip vs a longer look-ahead
-            total = float(power[start:ref_stop].sum())
+            start = max(0, (onset - PREROLL) // self.hop)
+            stop = start + clip_frames
+            total = float(power[start:max(stop, start + look)].sum())
             out[i] = float(power[start:stop].sum()) / total if total > 0 else 1.0
         return out
 
 
 def analyze(x, sr, k, min_gap_ms):
-    """Run the detector over already-loaded audio.
+    """Run the detector over already-loaded audio without writing anything.
 
     Args:
         x: Mono audio samples.
@@ -406,17 +477,15 @@ def analyze(x, sr, k, min_gap_ms):
         min_gap_ms: Debounce gap passed to detect_onsets, ms.
 
     Returns:
-        An Analysis with the detection results. Writes nothing to disk.
+        An Analysis with the detection results.
     """
-    frame = max(1, int(round(FRAME_MS / 1000.0 * sr)))
-    hop = max(1, int(round(HOP_MS / 1000.0 * sr)))
-    env, hop = rms_envelope(x, frame, hop)
+    env, hop = _envelope(x, sr)
     onsets, threshold = detect_onsets(env, hop, sr, k, min_gap_ms)
     return Analysis(x, sr, env, hop, onsets, threshold, k, min_gap_ms)
 
 
 def analyze_file(wav_path, k, min_gap_ms):
-    """Load a WAV file and run the detector over it.
+    """Load a WAV file and run the detector over it without writing anything.
 
     Args:
         wav_path: Path to the WAV file.
@@ -424,66 +493,59 @@ def analyze_file(wav_path, k, min_gap_ms):
         min_gap_ms: Debounce gap passed to detect_onsets, ms.
 
     Returns:
-        An Analysis with the detection results. Writes nothing to disk.
+        An Analysis with the detection results.
     """
     x, sr = read_wav(wav_path)
     return analyze(x, sr, k, min_gap_ms)
 
 
 def existing_clips(label, clips_dir):
-    """List clips already on disk for one label.
-
-    Matches only the exact `<label>_NN.wav` pattern this module writes, so a
-    label like 'a' cannot match an unrelated file such as 'space_01.wav'.
+    """List the clips on disk named exactly <label>_NN.wav, so 'a' never matches 'space_01.wav'.
 
     Args:
         label: Key label to match.
         clips_dir: Directory to search.
 
     Returns:
-        Sorted list of matching clip paths. Empty if clips_dir does not exist.
+        Sorted list of matching clip paths; empty if clips_dir does not exist.
     """
     if not os.path.isdir(clips_dir):
         return []
     pat = re.compile(r"^" + re.escape(label) + r"_\d+\.wav$")
-    return sorted(os.path.join(clips_dir, f)
-                  for f in os.listdir(clips_dir) if pat.match(f))
+    return sorted(os.path.join(clips_dir, f) for f in os.listdir(clips_dir) if pat.match(f))
 
 
 def write_clips(analysis, label, clips_dir, replace=True):
-    """Write one clip per detected onset.
+    """Write one <label>_NN.wav clip per detected onset.
 
     Args:
         analysis: Analysis to write clips from.
         label: Key label used as the clip filename prefix.
-        clips_dir: Directory to write clips into (created if missing).
-        replace: If True, delete this label's existing clips first. Without
-            it, a re-run that detects fewer presses than before leaves the
-            old run's extra clips behind, duplicating data in the pool.
+        clips_dir: Directory to write clips into, created if missing.
+        replace: Delete this label's existing clips first, so a run that
+            detects fewer presses leaves no clips from an earlier run.
 
     Returns:
         Tuple (paths written, number of existing clips removed).
     """
     os.makedirs(clips_dir, exist_ok=True)
-    removed = 0
-    if replace:
-        for p in existing_clips(label, clips_dir):
-            os.remove(p)
-            removed += 1
+    stale = existing_clips(label, clips_dir) if replace else []
+    for p in stale:
+        os.remove(p)
 
     written = []
     for i, onset in enumerate(analysis.onsets):
         out = os.path.join(clips_dir, f"{label}_{i:02d}.wav")
         write_wav(out, extract_clip(analysis.x, onset), analysis.sr)
         written.append(out)
-    return written, removed
+    return written, len(stale)
 
 
 # ----------------------------------------------------------------------------
-# Per-file driver (batch mode)
+# Manual mode: fixed settings for every file
 # ----------------------------------------------------------------------------
 def process_file(wav_path, label, clips_dir, k, min_gap_ms, expected, do_plot):
-    """Detect and write clips for one raw WAV file, using fixed settings.
+    """Detect and write clips for one raw WAV file with fixed settings, printing an OK/CHECK line.
 
     Args:
         wav_path: Path to the raw per-key recording.
@@ -492,10 +554,10 @@ def process_file(wav_path, label, clips_dir, k, min_gap_ms, expected, do_plot):
         k: Threshold multiplier: threshold = median + k*MAD.
         min_gap_ms: Debounce gap between onsets, ms.
         expected: Expected press count, for the OK/CHECK report.
-        do_plot: Whether to save a waveform+envelope PNG.
+        do_plot: Save a waveform and envelope PNG.
 
     Returns:
-        Number of onsets detected (and clips written).
+        Number of onsets detected, which is also the number of clips written.
     """
     a = analyze_file(wav_path, k, min_gap_ms)
     write_clips(a, label, clips_dir, replace=True)
@@ -503,27 +565,17 @@ def process_file(wav_path, label, clips_dir, k, min_gap_ms, expected, do_plot):
     status = "OK   " if a.n == expected else "CHECK"
     print(f"[{status}] {label:>6}: detected {a.n:3d} / expected {expected:3d}  "
           f"(sr={a.sr}, thr={a.threshold:.5f})")
-
     if do_plot:
-        _plot(label, a.x, a.env, a.hop, a.sr, a.onsets, a.threshold, clips_dir)
-
+        _plot(label, a, clips_dir)
     return a.n
 
 
-# ----------------------------------------------------------------------------
-# Plotting
-# ----------------------------------------------------------------------------
-def _plot(label, x, env, hop, sr, onsets, threshold, clips_dir):
-    """Save a waveform + envelope PNG for one file, if matplotlib is available.
+def _plot(label, a, clips_dir):
+    """Save a waveform and envelope PNG for one file, if matplotlib is installed.
 
     Args:
         label: Key label, used in the title and output filename.
-        x: Mono audio samples.
-        env: RMS energy envelope.
-        hop: Envelope hop size, samples.
-        sr: Sample rate, Hz.
-        onsets: Detected onset sample positions.
-        threshold: Detection threshold used.
+        a: Analysis to plot.
         clips_dir: Directory to save the PNG into.
     """
     try:
@@ -533,18 +585,19 @@ def _plot(label, x, env, hop, sr, onsets, threshold, clips_dir):
     except ImportError:
         print("  (--plot skipped: matplotlib not installed)")
         return
-    t_env = np.arange(len(env)) * hop / sr
+
     fig, ax = plt.subplots(2, 1, figsize=(12, 5), sharex=True)
-    ax[0].plot(np.arange(len(x)) / sr, x, lw=0.4)
+    ax[0].plot(np.arange(len(a.x)) / a.sr, a.x, lw=0.4)
     ax[0].set_ylabel("waveform")
-    ax[0].set_title(f"{label}: {len(onsets)} detected")
-    ax[1].plot(t_env, env, lw=0.6, label="RMS env")
-    ax[1].axhline(threshold, color="r", ls="--", lw=0.8, label="threshold")
-    for onset in onsets:
-        ax[1].axvline(onset / sr, color="g", lw=0.6, alpha=0.6)
+    ax[0].set_title(f"{label}: {a.n} detected")
+    ax[1].plot(np.arange(len(a.env)) * a.hop / a.sr, a.env, lw=0.6, label="RMS env")
+    ax[1].axhline(a.threshold, color="r", ls="--", lw=0.8, label="threshold")
+    for onset in a.onsets:
+        ax[1].axvline(onset / a.sr, color="g", lw=0.6, alpha=0.6)
     ax[1].set_ylabel("energy")
     ax[1].set_xlabel("time (s)")
     ax[1].legend(loc="upper right", fontsize=8)
+
     out = os.path.join(clips_dir, f"{label}_envelope.png")
     fig.tight_layout()
     fig.savefig(out, dpi=110)
@@ -552,16 +605,44 @@ def _plot(label, x, env, hop, sr, onsets, threshold, clips_dir):
     print(f"  plot -> {out}")
 
 
+def _run_manual_mode(labels, raw_dir, clips_dir, threshold_k, min_gap_ms, expected, do_plot):
+    """Process every label with the same fixed detector settings.
+
+    Args:
+        labels: Key labels to process.
+        raw_dir: Directory containing the raw per-key recordings.
+        clips_dir: Output directory for clips.
+        threshold_k: Fixed k for threshold = median + k*MAD.
+        min_gap_ms: Fixed debounce between onsets, ms.
+        expected: Expected press count, for the OK/CHECK report.
+        do_plot: Save a waveform and envelope PNG per file.
+
+    Returns:
+        Total number of clips written across all labels.
+    """
+    total = 0
+    for label in labels:
+        wav_path = os.path.join(raw_dir, f"{label}.wav")
+        if not os.path.isfile(wav_path):
+            print(f"[MISS ] {label:>6}: {wav_path} not found")
+            continue
+        total += process_file(wav_path, label, clips_dir,
+                              threshold_k, min_gap_ms, expected, do_plot)
+    return total
+
+
 # ----------------------------------------------------------------------------
-# Auto mode -- tune each file independently to the expected press count
+# Auto mode: tune each file independently to the expected press count
 # ----------------------------------------------------------------------------
 PARAMS_FILE = "isolation_params.json"
 
-# Every recording differs (mic distance, room noise, how hard the key was hit),
-# so a single global threshold does not fit the set -- measured k values range
-# from ~4.5 to ~23 across 27 files. Auto mode searches each file on its own.
+# Recordings differ in mic distance, room noise, and strike force, so k is
+# searched per file; the k yielding 25 has ranged from about 4.5 to 26.
 AUTO_K_GRID = np.round(np.arange(1.0, 30.01, 0.25), 2)
 AUTO_GAP_GRID = (350.0, 450.0, 550.0, 700.0, 850.0, 1000.0)
+NARROW_KWIN = 3             # fewer k grid steps than this hitting the target is flagged
+
+TunedFile = namedtuple("TunedFile", "analysis kwin cov n_low note")
 
 
 def _contiguous_runs(values, step=0.26):
@@ -586,11 +667,11 @@ def _contiguous_runs(values, step=0.26):
 
 
 def tune_file(env, hop, sr, expected, k_grid=AUTO_K_GRID, gap_grid=AUTO_GAP_GRID):
-    """Search the parameter grid for settings giving exactly `expected` onsets.
+    """Find the smallest min-gap and the most stable k that give exactly `expected` onsets.
 
-    Prefers the smallest working min-gap, since a larger gap can hide a
-    genuine double press. Among k values that hit the target, picks the
-    middle of the widest contiguous run, since an edge value sits one noisy
+    The smallest working gap is preferred because a larger one can hide a
+    genuine double press. Among the k values that hit the target, the middle
+    of the widest contiguous run is chosen, since an edge value is one noisy
     press away from a different count.
 
     Args:
@@ -617,31 +698,8 @@ def tune_file(env, hop, sr, expected, k_grid=AUTO_K_GRID, gap_grid=AUTO_GAP_GRID
     return None
 
 
-TunedFile = namedtuple("TunedFile", "analysis kwin cov n_low note row")
-
-
-def _load_and_tune(wav_path, expected):
-    """Load a raw WAV file and search for settings hitting `expected` onsets.
-
-    Args:
-        wav_path: Path to the raw per-key recording.
-        expected: Target press count.
-
-    Returns:
-        Tuple (x, sr, env, hop, tuned), where `tuned` is the tune_file()
-        result and is None if no grid setting produces exactly `expected`
-        detections.
-    """
-    x, sr = read_wav(wav_path)
-    frame = max(1, int(round(FRAME_MS / 1000.0 * sr)))
-    hop = max(1, int(round(HOP_MS / 1000.0 * sr)))
-    env, hop = rms_envelope(x, frame, hop)
-    tuned = tune_file(env, hop, sr, expected)
-    return x, sr, env, hop, tuned
-
-
 def _closest_achievable_count(env, hop, sr, expected):
-    """Find the press count nearest to `expected` reachable by any k in the grid.
+    """Find the press count nearest to `expected` that any k in the grid reaches at the smallest gap.
 
     Args:
         env: RMS energy envelope for the file.
@@ -652,81 +710,171 @@ def _closest_achievable_count(env, hop, sr, expected):
     Returns:
         The achievable count closest to `expected`.
     """
-    counts = sorted({len(detect_onsets(env, hop, sr, float(k), 350.0)[0])
-                      for k in AUTO_K_GRID})
+    counts = sorted({len(detect_onsets(env, hop, sr, float(k), AUTO_GAP_GRID[0])[0])
+                     for k in AUTO_K_GRID})
     return min(counts, key=lambda c: abs(c - expected))
 
 
-def _build_tuned_result(label, x, sr, env, hop, tuned):
-    """Assemble the Analysis and review note for one successfully tuned file.
+def _review_note(n_low, kwin):
+    """Summarize why a tuned file needs review, or return "OK".
 
     Args:
-        label: Key label being processed.
+        n_low: Number of clips below LOW_COVERAGE.
+        kwin: Width, in grid steps, of the k window that reached the target.
+
+    Returns:
+        "OK", or "CHECK: " followed by the reasons.
+    """
+    reasons = []
+    if n_low:
+        reasons.append(f"{n_low} clip(s) under {LOW_COVERAGE:.0%} coverage")
+    if kwin < NARROW_KWIN:
+        reasons.append(f"narrow k window ({kwin} step{'s' if kwin != 1 else ''})")
+    return "CHECK: " + ", ".join(reasons) if reasons else "OK"
+
+
+def _build_tuned_result(x, sr, env, hop, tuned):
+    """Wrap a successful tune_file result in an Analysis with its coverage and review note.
+
+    Args:
         x: Loaded audio samples for the file.
         sr: Sample rate, Hz.
         env: RMS energy envelope for the file.
         hop: Envelope hop size, samples.
-        tuned: Result tuple from tune_file().
+        tuned: Result tuple from tune_file.
 
     Returns:
         A TunedFile with the Analysis, k-window width, coverage array,
-        low-coverage count, review note ("OK" or "CHECK: ..."), and the
-        formatted report row for this file.
+        low-coverage count, and review note.
     """
     k, gap, onsets, threshold, kwin = tuned
     a = Analysis(x, sr, env, hop, onsets, threshold, k, gap)
     cov = a.coverage()
     n_low = int((cov < LOW_COVERAGE).sum())
-
-    note = "OK"
-    if n_low or kwin < 3:
-        bits = []
-        if n_low:
-            bits.append(f"{n_low} clip(s) under {LOW_COVERAGE:.0%} coverage")
-        if kwin < 3:
-            bits.append(f"narrow k window ({kwin} step{'s' if kwin != 1 else ''})")
-        note = "CHECK: " + ", ".join(bits)
-
-    row = (f"{label:>6} {k:7g} {gap:6.0f} {kwin:5d} {len(onsets):4d} "
-           f"{np.median(cov):7.0%} {cov.min():7.0%} {n_low:4d}  {note}")
-    return TunedFile(a, kwin, cov, n_low, note, row)
+    return TunedFile(a, kwin, cov, n_low, _review_note(n_low, kwin))
 
 
-def _params_record(analysis, kwin, cov, n_low, expected, wav_path):
-    """Build the JSON-serializable settings record for one tuned file.
+def _format_row(label, *cells):
+    """Format one row of the auto-mode table.
 
     Args:
-        analysis: Analysis for the file's chosen settings.
-        kwin: Width, in grid steps, of the k window that reached `expected`.
-        cov: Per-onset coverage fractions for the file.
-        n_low: Number of clips below LOW_COVERAGE.
+        label: Key label.
+        *cells: The k, gap, kwin, n, cov med, cov min, and low cells, then
+            the result text.
+
+    Returns:
+        The formatted row.
+    """
+    k, gap, kwin, n, cov_med, cov_min, low, result = cells
+    return (f"{label:>6} {k:>7} {gap:>6} {kwin:>5} {n:>4} "
+            f"{cov_med:>8} {cov_min:>8} {low:>4}  {result}")
+
+
+def _tuned_row(label, tf):
+    """Format the auto-mode table row for a successfully tuned file.
+
+    Args:
+        label: Key label.
+        tf: The file's TunedFile.
+
+    Returns:
+        The formatted row.
+    """
+    a, cov = tf.analysis, tf.cov
+    return (f"{label:>6} {a.k:7g} {a.min_gap_ms:6.0f} {tf.kwin:5d} {a.n:4d} "
+            f"{np.median(cov):7.0%} {cov.min():7.0%} {tf.n_low:4d}  {tf.note}")
+
+
+def _tune_label(label, wav_path, expected):
+    """Load and tune one key's recording and print its table row.
+
+    Args:
+        label: Key label.
+        wav_path: Path to the raw recording.
+        expected: Target press count.
+
+    Returns:
+        Tuple (tuned_file, failure): a TunedFile and None on success, or
+        None and the failure reason.
+    """
+    if not os.path.isfile(wav_path):
+        print(f"{label:>6}  {'MISSING':>50}")
+        return None, "file not found"
+
+    x, sr = read_wav(wav_path)
+    env, hop = _envelope(x, sr)
+    tuned = tune_file(env, hop, sr, expected)
+    if tuned is None:
+        near = _closest_achievable_count(env, hop, sr, expected)
+        print(_format_row(label, *["-"] * 7, f"FAILED: never {expected} (closest {near})"))
+        return None, f"no setting yields {expected}; closest {near}"
+
+    tf = _build_tuned_result(x, sr, env, hop, tuned)
+    print(_tuned_row(label, tf))
+    return tf, None
+
+
+def _params_record(tf, expected, wav_path):
+    """Build the isolation_params.json entry recording one key's chosen settings and coverage.
+
+    Args:
+        tf: The key's TunedFile.
         expected: Target press count for this session.
         wav_path: Path to the source raw recording.
 
     Returns:
-        A dict suitable for writing into isolation_params.json.
+        A JSON-serializable dict.
     """
+    a = tf.analysis
     return {
-        "threshold_k": analysis.k,
-        "min_gap_ms": analysis.min_gap_ms,
+        "threshold_k": a.k,
+        "min_gap_ms": a.min_gap_ms,
         "expected": int(expected),
-        "detected": analysis.n,
-        "k_window_steps": kwin,
-        "sample_rate": analysis.sr,
+        "detected": a.n,
+        "k_window_steps": tf.kwin,
+        "sample_rate": a.sr,
         "source": os.path.basename(wav_path),
-        "coverage_median": round(float(np.median(cov)), 4),
-        "coverage_min": round(float(cov.min()), 4),
-        "clips_below_coverage": n_low,
+        "coverage_median": round(float(np.median(tf.cov)), 4),
+        "coverage_min": round(float(tf.cov.min()), 4),
+        "clips_below_coverage": tf.n_low,
     }
 
 
-def _report_auto_summary(clips_dir, dry_run, ok, flagged, failed, saved):
-    """Print the end-of-run summary for auto mode and save per-key parameters.
+def _print_auto_header(n_files, expected, dry_run):
+    """Print the auto-mode banner and table header.
 
     Args:
-        clips_dir: Directory clips were written into (already session-qualified).
-        dry_run: Whether this was a dry run (nothing written).
-        ok: List of (label, clips_written, clips_removed) for succeeded files.
+        n_files: Number of files to tune.
+        expected: Target press count.
+        dry_run: Whether nothing will be written.
+    """
+    hdr = _format_row("key", "k", "gap", "kwin", "n", "cov med", "cov min", "low", "result")
+    print(f"\nauto-tuning {n_files} file(s) to exactly {expected} presses each"
+          + ("  [DRY RUN -- nothing will be written]" if dry_run else ""))
+    print(hdr)
+    print("-" * len(hdr))
+
+
+def _print_label_list(title, items):
+    """Print a titled list of (label, text) pairs, or nothing if the list is empty.
+
+    Args:
+        title: Heading printed before the count.
+        items: List of (label, text) tuples.
+    """
+    if items:
+        print(f"\n{title} ({len(items)}):")
+        for label, text in items:
+            print(f"  {label:>6}: {text}")
+
+
+def _report_auto_summary(clips_dir, dry_run, ok, flagged, failed, saved):
+    """Print the end-of-run summary for auto mode and save the per-key parameters.
+
+    Args:
+        clips_dir: Directory clips were written into, session included.
+        dry_run: Whether this was a dry run.
+        ok: List of (label, clips_written, clips_removed) for written files.
         flagged: List of (label, note) for files that need review.
         failed: List of (label, reason) for files that could not be tuned.
         saved: Per-key settings dict to write to isolation_params.json.
@@ -742,31 +890,20 @@ def _report_auto_summary(clips_dir, dry_run, ok, flagged, failed, saved):
         print(f"wrote {total} clips for {len(ok)} key(s) to {clips_dir}/"
               + (f" (replaced {replaced} existing)" if replaced else ""))
         print(f"per-key parameters recorded in {path}")
-    if flagged:
-        print(f"\nflagged for review ({len(flagged)}):")
-        for label, note in flagged:
-            print(f"  {label:>6}: {note}")
-    if failed:
-        print(f"\nFAILED ({len(failed)}):")
-        for label, why in failed:
-            print(f"  {label:>6}: {why}")
+    _print_label_list("flagged for review", flagged)
+    _print_label_list("FAILED", failed)
     return 1 if failed else 0
 
 
 def auto_session(labels, raw_dir, clips_dir, expected, dry_run=False, session=None):
-    """Tune every raw file to `expected` presses independently, then write clips.
-
-    Each file's detector settings are searched from scratch, since one
-    global setting does not fit every recording equally well. Pass
-    `session` to add this pool to a session's clips instead of replacing
-    them.
+    """Tune every raw file to `expected` presses independently, then write its clips.
 
     Args:
         labels: Key labels to process, each backed by <raw_dir>/<label>.wav.
         raw_dir: Directory containing the raw per-key recordings.
         clips_dir: Base output directory for clips.
         expected: Target press count per key.
-        dry_run: If True, report tuning results for every file but write nothing.
+        dry_run: Report tuning results for every file but write nothing.
         session: Subdirectory of clips_dir to write into, so a new recording
             session adds to the pool instead of replacing an earlier one.
 
@@ -778,38 +915,18 @@ def auto_session(labels, raw_dir, clips_dir, expected, dry_run=False, session=No
     saved = _load_params(clips_dir)
     ok, failed, flagged = [], [], []
 
-    hdr = (f"{'key':>6} {'k':>7} {'gap':>6} {'kwin':>5} {'n':>4} "
-           f"{'cov med':>8} {'cov min':>8} {'low':>4}  result")
-    print(f"\nauto-tuning {len(labels)} file(s) to exactly {expected} presses each"
-          + ("  [DRY RUN -- nothing will be written]" if dry_run else ""))
-    print(hdr)
-    print("-" * len(hdr))
-
+    _print_auto_header(len(labels), expected, dry_run)
     for label in labels:
         wav_path = os.path.join(raw_dir, f"{label}.wav")
-        if not os.path.isfile(wav_path):
-            print(f"{label:>6}  {'MISSING':>50}")
-            failed.append((label, "file not found"))
+        tf, failure = _tune_label(label, wav_path, expected)
+        if failure:
+            failed.append((label, failure))
             continue
-
-        x, sr, env, hop, tuned = _load_and_tune(wav_path, expected)
-        if tuned is None:
-            near = _closest_achievable_count(env, hop, sr, expected)
-            print(f"{label:>6} {'-':>7} {'-':>6} {'-':>5} {'-':>4} "
-                  f"{'-':>8} {'-':>8} {'-':>4}  FAILED: never {expected} "
-                  f"(closest {near})")
-            failed.append((label, f"no setting yields {expected}; closest {near}"))
-            continue
-
-        tf = _build_tuned_result(label, x, sr, env, hop, tuned)
-        print(tf.row)
         if tf.note != "OK":
             flagged.append((label, tf.note))
-
         if not dry_run:
             written, removed = write_clips(tf.analysis, label, clips_dir, replace=True)
-            saved[label] = _params_record(tf.analysis, tf.kwin, tf.cov, tf.n_low,
-                                           expected, wav_path)
+            saved[label] = _params_record(tf, expected, wav_path)
             ok.append((label, len(written), removed))
 
     return _report_auto_summary(clips_dir, dry_run, ok, flagged, failed, saved)
@@ -838,7 +955,7 @@ def _save_params(clips_dir, params):
     """Write per-key settings to isolation_params.json.
 
     Args:
-        clips_dir: Directory to write into (created if missing).
+        clips_dir: Directory to write into, created if missing.
         params: Settings dict to serialize.
 
     Returns:
@@ -855,7 +972,7 @@ def _save_params(clips_dir, params):
 # CLI
 # ----------------------------------------------------------------------------
 def build_parser():
-    """Build the command-line argument parser.
+    """Build the argument parser for the extraction CLI.
 
     Returns:
         A configured argparse.ArgumentParser.
@@ -882,18 +999,28 @@ def build_parser():
     return p
 
 
-def _print_no_labels_diagnostic(raw_dir):
-    """Report that a raw directory has no top-level .wav files.
+def _discover_labels(raw_dir):
+    """List the labels of the .wav files directly inside raw_dir, without recursing.
 
-    --raw-dir is not recursive, so a directory of session subfolders looks
-    empty. If raw_dir contains session subfolders, suggests pointing at one.
+    Args:
+        raw_dir: Directory to scan.
+
+    Returns:
+        Sorted list of file names without the .wav extension.
+    """
+    return sorted(os.path.splitext(f)[0] for f in os.listdir(raw_dir)
+                  if f.lower().endswith(".wav"))
+
+
+def _print_no_labels_diagnostic(raw_dir):
+    """Report that raw_dir has no top-level .wav files and suggest a session subfolder if it has any.
 
     Args:
         raw_dir: Directory that was scanned.
     """
-    subs = sorted(d for d in os.listdir(raw_dir)
-                  if os.path.isdir(os.path.join(raw_dir, d))) \
-        if os.path.isdir(raw_dir) else []
+    subs = []
+    if os.path.isdir(raw_dir):
+        subs = sorted(d for d in os.listdir(raw_dir) if os.path.isdir(os.path.join(raw_dir, d)))
     print(f"no .wav files directly in {raw_dir}", file=sys.stderr)
     if subs:
         print(f"  it contains session subfolder(s): {', '.join(subs)}", file=sys.stderr)
@@ -902,54 +1029,25 @@ def _print_no_labels_diagnostic(raw_dir):
               f"--session {subs[-1]}", file=sys.stderr)
 
 
-def _run_manual_mode(labels, raw_dir, clips_dir, threshold_k, min_gap_ms, expected, do_plot):
-    """Process every label with fixed detector settings (non-auto mode).
-
-    Args:
-        labels: Key labels to process.
-        raw_dir: Directory containing the raw per-key recordings.
-        clips_dir: Output directory for clips.
-        threshold_k: Fixed k for threshold = median + k*MAD.
-        min_gap_ms: Fixed debounce between onsets, ms.
-        expected: Expected press count, for the OK/CHECK report.
-        do_plot: Whether to save a waveform+envelope PNG per file.
-
-    Returns:
-        Total number of clips written across all labels.
-    """
-    total = 0
-    for label in labels:
-        wav_path = os.path.join(raw_dir, f"{label}.wav")
-        if not os.path.isfile(wav_path):
-            print(f"[MISS ] {label:>6}: {wav_path} not found")
-            continue
-        total += process_file(wav_path, label, clips_dir,
-                              threshold_k, min_gap_ms, expected, do_plot)
-    return total
-
-
 def main(argv=None):
-    """Parse CLI arguments and run either auto or manual extraction mode.
+    """Parse command-line arguments and run auto or manual extraction.
 
     Args:
         argv: Argument list to parse, or None to use sys.argv.
 
     Returns:
-        Process exit code.
+        Process exit code: 0 on success, 1 if no labels were found or a
+        file failed to tune, 2 if the raw directory does not exist.
     """
     args = build_parser().parse_args(argv)
 
     if args.only is not None:
         labels = [args.only]
+    elif not os.path.isdir(args.raw_dir):
+        print(f"error: raw dir not found: {args.raw_dir}", file=sys.stderr)
+        return 2
     else:
-        if not os.path.isdir(args.raw_dir):
-            print(f"error: raw dir not found: {args.raw_dir}", file=sys.stderr)
-            return 2
-        labels = sorted(
-            os.path.splitext(f)[0]
-            for f in os.listdir(args.raw_dir)
-            if f.lower().endswith(".wav")
-        )
+        labels = _discover_labels(args.raw_dir)
 
     if not labels:
         _print_no_labels_diagnostic(args.raw_dir)

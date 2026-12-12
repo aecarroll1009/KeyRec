@@ -17,21 +17,12 @@ import sys
 
 import numpy as np
 
-# Categorical slots 1 and 2 of the validated default palette, used unmodified
-# and in fixed order. Blue/orange is the canonical colour-vision-deficiency-safe
-# pair; series identity is also carried by a direct label, never colour alone.
-SERIES_COLORS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100"]
-SURFACE = "#fcfcfb"
-TEXT_PRIMARY = "#0b0b0b"
-TEXT_SECONDARY = "#52514e"
-GRID = "#e0dfda"
+from plot_style import (GRID, SERIES_COLORS, SURFACE, TEXT_PRIMARY, TEXT_SECONDARY,
+                        new_figure, save_figure)
 
 
 def rolling_mean(y, window):
-    """Compute a centred rolling mean, shrinking the window at the edges.
-
-    Shrinking rather than padding avoids introducing edge artefacts or a
-    phantom flat run at either end of the series.
+    """Compute a centred rolling mean whose window shrinks at the edges instead of padding.
 
     Args:
         y: 1-D sequence of values.
@@ -53,7 +44,7 @@ def rolling_mean(y, window):
 
 
 def load_history(path):
-    """Load the per-epoch training history from a checkpoint.
+    """Load a checkpoint's per-epoch history together with its best accuracy and model info.
 
     Args:
         path: Path to a checkpoint saved by train.py.
@@ -96,7 +87,7 @@ def _draw_chance_line(ax, n_classes):
 
 
 def _draw_series(ax, series, smooth):
-    """Draw the raw trace, rolling mean, peak marker, and label for each series.
+    """Draw each series' raw trace, rolling mean, saved-checkpoint marker, and end label.
 
     Args:
         ax: Matplotlib axes to draw on.
@@ -110,17 +101,15 @@ def _draw_series(ax, series, smooth):
         ax.plot(h["epoch"], h["val_acc"], color=c, lw=0.7, alpha=0.22, zorder=2)
         ax.plot(h["epoch"], mean, color=c, lw=2.0, zorder=3,
                 label=f"{name} (best {h['best']:.1%})")
-        # Peak marker: where the saved checkpoint actually came from.
         ax.plot([h["best_epoch"]], [h["best"]], marker="o", ms=8, color=c,
                 mec=SURFACE, mew=2.0, zorder=5)
-        # Direct label at the right edge -- identity without reading the legend.
         ax.annotate(f" {name}", xy=(h["epoch"][-1], mean[-1]),
                     va="center", ha="left", fontsize=10, color=c, fontweight="bold",
                     annotation_clip=False)
 
 
 def _style_axes(ax, series, n_classes):
-    """Apply axis labels, title, limits, and gridline/spine styling.
+    """Set the axis labels, title, and limits, and style the gridlines and spines.
 
     Args:
         ax: Matplotlib axes to style.
@@ -164,7 +153,7 @@ def _add_legend_and_footnote(fig, ax):
 
 
 def plot(series, out_path, smooth=25):
-    """Draw validation accuracy vs epoch for one or more checkpoints.
+    """Draw validation accuracy against epoch for one or more checkpoints and save the PNG.
 
     Args:
         series: List of (name, history) pairs, where history is a dict as
@@ -175,31 +164,18 @@ def plot(series, out_path, smooth=25):
     Returns:
         The output path.
     """
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    fig, ax = plt.subplots(figsize=(10, 5.6), facecolor=SURFACE)
-    ax.set_facecolor(SURFACE)
-
+    fig, ax = new_figure((10, 5.6))
     n_classes = series[0][1]["n_classes"]
     _draw_chance_line(ax, n_classes)
     _draw_series(ax, series, smooth)
     _style_axes(ax, series, n_classes)
     _add_legend_and_footnote(fig, ax)
 
-    fig.tight_layout(rect=(0, 0.03, 1, 1))
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    fig.savefig(out_path, dpi=150, facecolor=SURFACE)
-    plt.close(fig)
-    return out_path
+    return save_figure(fig, out_path, rect=(0, 0.03, 1, 1))
 
 
 def _split_spec(spec):
-    """Split 'path' or 'path:Display Name' into (path, name).
-
-    Splits on the last colon, but only past index 1. A colon at index 1 is
-    a Windows drive letter, not a name separator.
+    """Split 'path' or 'path:Display Name' on its last colon, ignoring a drive-letter colon at index 1.
 
     Args:
         spec: The --ckpt argument value.
@@ -213,8 +189,22 @@ def _split_spec(spec):
     return spec, ""
 
 
+def build_parser():
+    """Build the argument parser for the training-curve CLI.
+
+    Returns:
+        Configured argparse.ArgumentParser.
+    """
+    p = argparse.ArgumentParser(description="Plot validation accuracy vs epoch from checkpoints.")
+    p.add_argument("--ckpt", action="append", required=True,
+                   help="checkpoint path, optionally 'path:Display Name'. Repeatable.")
+    p.add_argument("--out", default="training_curves.png")
+    p.add_argument("--smooth", type=int, default=25, help="rolling-mean window (epochs)")
+    return p
+
+
 def main(argv=None):
-    """Parse arguments, plot the requested checkpoints, and print a summary.
+    """Plot the requested checkpoints' training curves and print each one's selection gap.
 
     Args:
         argv: Argument list to parse; defaults to sys.argv when None.
@@ -222,12 +212,7 @@ def main(argv=None):
     Returns:
         Process exit code (0 on success, 2 if a checkpoint is missing).
     """
-    p = argparse.ArgumentParser(description="Plot validation accuracy vs epoch from checkpoints.")
-    p.add_argument("--ckpt", action="append", required=True,
-                   help="checkpoint path, optionally 'path:Display Name'. Repeatable.")
-    p.add_argument("--out", default="training_curves.png")
-    p.add_argument("--smooth", type=int, default=25, help="rolling-mean window (epochs)")
-    args = p.parse_args(argv)
+    args = build_parser().parse_args(argv)
 
     series = []
     for spec in args.ckpt:
